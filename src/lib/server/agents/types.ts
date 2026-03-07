@@ -2,6 +2,7 @@ import type {
   AgentProvider,
   AppStatus,
   ChatStreamEvent,
+  LoginStartResponse,
   ProviderCatalogEntry,
   ThreadHistoryResponse,
 } from "@/lib/types";
@@ -16,13 +17,10 @@ export type AgentAdapter = {
   metadata: ProviderCatalogEntry;
   getStatus(): Promise<AppStatus>;
   ensureInstalled(onEvent: (event: InstallLogEvent) => void): Promise<AppStatus>;
-  startLogin(): Promise<{
-    authUrl: string;
-    loginId: string | null;
-  }>;
+  startLogin(): Promise<LoginStartResponse>;
   readThreadHistory(threadId: string): Promise<ThreadHistoryResponse>;
   streamChat(
-    input: { threadId?: string | null; message: string },
+    input: { threadId?: string | null; message: string; model?: string | null },
     onEvent: (event: ChatStreamEvent) => void,
     signal?: AbortSignal,
   ): Promise<void>;

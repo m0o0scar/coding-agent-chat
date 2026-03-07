@@ -1,10 +1,14 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import os from "node:os";
+import path from "node:path";
+import { readFile } from "node:fs/promises";
 
 import type {
   AppStatus,
   ChatStreamEvent,
   CodexAccount,
   HistoryEntry,
+  ModelOption,
   ThreadHistoryResponse,
   ToolTraceSource,
 } from "@/lib/types";
@@ -167,6 +171,38 @@ const CLIENT_INFO = {
   name: "codex-chat",
   version: "0.1.0",
 };
+const CODEX_MODEL_OPTIONS: ModelOption[] = [
+  {
+    id: "gpt-5.4",
+    label: "GPT-5.4",
+    description: "Balanced frontier GPT-5 model.",
+  },
+  {
+    id: "gpt-5.3-codex",
+    label: "GPT-5.3 Codex",
+    description: "Agentic coding model tuned for code tasks.",
+  },
+  {
+    id: "gpt-5.2-codex",
+    label: "GPT-5.2 Codex",
+    description: "Earlier Codex-tuned GPT-5 model.",
+  },
+  {
+    id: "gpt-5.1-codex-max",
+    label: "GPT-5.1 Codex Max",
+    description: "High-capability Codex variant.",
+  },
+  {
+    id: "gpt-5",
+    label: "GPT-5",
+    description: "General GPT-5 model.",
+  },
+  {
+    id: "o3",
+    label: "o3",
+    description: "Reasoning-focused model.",
+  },
+];
 
 let activeInstall: Promise<void> | null = null;
 let activeLoginSession: CodexLoginSession | null = null;
@@ -202,6 +238,31 @@ function stringifyCompact(value: unknown): string | null {
   } catch {
     return String(value);
   }
+}
+
+async function readCodexConfiguredModel() {
+  try {
+    const config = await readFile(path.join(os.homedir(), ".codex", "config.toml"), "utf8");
+    const match = config.match(/^\s*model\s*=\s*"([^"\n]+)"/m);
+    return match?.[1]?.trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+function codexModelOptions(configuredModel: string | null) {
+  if (!configuredModel || CODEX_MODEL_OPTIONS.some((model) => model.id === configuredModel)) {
+    return CODEX_MODEL_OPTIONS;
+  }
+
+  return [
+    {
+      id: configuredModel,
+      label: configuredModel,
+      description: "Configured locally in ~/.codex/config.toml.",
+    },
+    ...CODEX_MODEL_OPTIONS,
+  ];
 }
 
 function parseJsonRecord(value: string): Record<string, unknown> | null {
@@ -326,20 +387,25 @@ class CodexAppServerConnection {
   private notificationListener: ((message: JsonRpcMessage) => void) | null = null;
   private stderrListener: ((text: string) => void) | null = null;
 
-  constructor() {
+  constructor(options: { model?: string | null } = {}) {
+    const args = [
+      "-c",
+      'approval_policy="never"',
+      "-c",
+      'sandbox_mode="workspace-write"',
+    ];
+    if (options.model?.trim()) {
+      args.push("-c", `model=${JSON.stringify(options.model.trim())}`);
+    }
+    args.push("app-server");
+
     this.child = spawn(
       "codex",
-      [
-        "-c",
-        'approval_policy="never"',
-        "-c",
-        'sandbox_mode="workspace-write"',
-        "app-server",
-      ],
+      args,
       {
-      env: process.env,
-      stdio: ["pipe", "pipe", "pipe"],
-      cwd: WORKSPACE_ROOT,
+        env: process.env,
+        stdio: ["pipe", "pipe", "pipe"],
+        cwd: WORKSPACE_ROOT,
       },
     );
 
@@ -575,6 +641,9 @@ async function readAccount() {
 export async function getAppStatus(): Promise<AppStatus> {
   const installCommand = getInstallCommandString();
   const installProbe = await isCodexInstalled();
+  const configuredModel = await readCodexConfiguredModel();
+  const models = codexModelOptions(configuredModel);
+  const defaultModel = configuredModel || models[0]?.id || null;
 
   if (!installProbe.installed) {
     return {
@@ -584,6 +653,8 @@ export async function getAppStatus(): Promise<AppStatus> {
       loggedIn: false,
       account: null,
       installCommand,
+      models,
+      defaultModel,
     };
   }
 
@@ -596,6 +667,8 @@ export async function getAppStatus(): Promise<AppStatus> {
       loggedIn: account !== null,
       account,
       installCommand,
+      models,
+      defaultModel,
     };
   } catch {
     const loginStatus = await readCommandOutput("codex", ["login", "status"]);
@@ -606,6 +679,8 @@ export async function getAppStatus(): Promise<AppStatus> {
       loggedIn: loginStatus.exitCode === 0,
       account: null,
       installCommand,
+      models,
+      defaultModel,
     };
   }
 }
@@ -836,11 +911,11 @@ function normalizeToolProgressMessage(params: Record<string, unknown>) {
 }
 
 export async function streamChat(
-  input: { threadId?: string | null; message: string },
+  input: { threadId?: string | null; message: string; model?: string | null },
   onEvent: (event: ChatStreamEvent) => void,
   signal?: AbortSignal,
 ) {
-  const connection = new CodexAppServerConnection();
+  const connection = new CodexAppServerConnection({ model: input.model });
   const turnDone = createDeferred<void>();
   const rawToolCalls = new Map<string, { source: ToolTraceSource; tool: string }>();
   let rawEventSequence = 0;

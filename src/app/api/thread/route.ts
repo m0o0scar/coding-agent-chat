@@ -7,7 +7,7 @@ import type { AgentProvider } from "@/lib/types";
 export const runtime = "nodejs";
 
 function normalizeProvider(value: string | null): AgentProvider {
-  if (value === "claude" || value === "gemini" || value === "codex") {
+  if (value === "claude" || value === "cursor" || value === "gemini" || value === "codex") {
     return value;
   }
 

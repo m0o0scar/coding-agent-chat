@@ -10,7 +10,7 @@ function providerFromUrl(request: Request): AgentProvider {
   const url = new URL(request.url);
   const value = url.searchParams.get("provider");
 
-  if (value === "claude" || value === "gemini" || value === "codex") {
+  if (value === "claude" || value === "cursor" || value === "gemini" || value === "codex") {
     return value;
   }
 

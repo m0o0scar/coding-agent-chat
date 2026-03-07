@@ -1,10 +1,16 @@
-export type AgentProvider = "codex" | "claude" | "gemini";
+export type AgentProvider = "codex" | "claude" | "gemini" | "cursor";
 
 export type ProviderCatalogEntry = {
   id: AgentProvider;
   label: string;
   description: string;
   available: boolean;
+};
+
+export type ModelOption = {
+  id: string;
+  label: string;
+  description?: string | null;
 };
 
 export type CodexAccount = {
@@ -19,7 +25,8 @@ export type ToolTraceSource =
   | "custom"
   | "dynamic"
   | "web_search"
-  | "local_shell";
+  | "local_shell"
+  | "acp";
 
 export type FileChange = {
   path: string;
@@ -34,6 +41,8 @@ export type AppStatus = {
   loggedIn: boolean;
   account: CodexAccount | null;
   installCommand: string;
+  models: ModelOption[];
+  defaultModel: string | null;
 };
 
 export type InstallStreamEvent =
@@ -52,6 +61,19 @@ export type InstallStreamEvent =
     }
   | {
       type: "error";
+      message: string;
+    };
+
+export type LoginStartResponse =
+  | {
+      kind: "browser";
+      authUrl: string;
+      loginId?: string | null;
+      message?: string | null;
+    }
+  | {
+      kind: "pending";
+      loginId?: string | null;
       message: string;
     };
 
@@ -119,6 +141,7 @@ export type ChatRequest = {
   provider?: AgentProvider;
   message: string;
   threadId?: string | null;
+  model?: string | null;
 };
 
 export type ChatStreamEvent =

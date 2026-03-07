@@ -14,6 +14,7 @@ import type {
   ChatStreamEvent,
   HistoryEntry,
   InstallStreamEvent,
+  LoginStartResponse,
   ProviderCatalogEntry,
   ThreadHistoryResponse,
 } from "@/lib/types";
@@ -51,8 +52,24 @@ function threadStorageKey(provider: AgentProvider) {
   return `codex-chat.thread.${provider}`;
 }
 
+function historyStorageKey(provider: AgentProvider, threadId: string) {
+  return `codex-chat.history.${provider}.${threadId}`;
+}
+
+function modelStorageKey(provider: AgentProvider) {
+  return `codex-chat.model.${provider}`;
+}
+
 function planSummary(steps: Array<{ title: string; status: string }>) {
   return steps.map((step) => `${step.status.toUpperCase()} ${step.title}`).join("\n");
+}
+
+function selectedModelOption(status: AppStatus | null, model: string | null) {
+  if (!status || !model) {
+    return null;
+  }
+
+  return status.models.find((option) => option.id === model) ?? null;
 }
 
 function stringifyValue(value: unknown): string | null {
@@ -79,6 +96,8 @@ function toolLabel(entry: ToolEntry) {
       return "Web Search";
     case "local_shell":
       return "Local Shell";
+    case "acp":
+      return "ACP Tool";
     case "custom":
       return "Custom Tool";
     case "dynamic":
@@ -104,12 +123,96 @@ function fileChangeLabel(entry: FileChangeEntry) {
   return entry.changes.map((change) => `${change.kind.toUpperCase()} ${change.path}`).join("\n");
 }
 
+function loginButtonLabel(provider: AgentProvider) {
+  switch (provider) {
+    case "cursor":
+      return "Open Cursor login";
+    case "gemini":
+      return "Start Google login";
+    default:
+      return "Open ChatGPT login";
+  }
+}
+
+function loginHint(provider: AgentProvider) {
+  switch (provider) {
+    case "cursor":
+      return "Cursor will open its browser sign-in flow. Finish it, then come back here.";
+    case "gemini":
+      return "Gemini uses Google sign-in. Finish the browser flow if one opens, then come back here.";
+    default:
+      return "Finish the browser sign-in, then come back here.";
+  }
+}
+
 function normalizeHistory(entries: HistoryEntry[]): UiEntry[] {
   return entries
     .filter((entry) =>
       entry.kind === "reasoning" ? Boolean(entry.summary.trim() || entry.text.trim()) : true,
     )
     .map((entry) => ({ ...entry, live: false })) as UiEntry[];
+}
+
+function historyForStorage(entries: UiEntry[]): HistoryEntry[] {
+  return entries.map((entry) => {
+    switch (entry.kind) {
+      case "assistant":
+        return {
+          kind: "assistant",
+          id: entry.id,
+          text: entry.text,
+          phase: entry.phase,
+        };
+      case "reasoning":
+        return {
+          kind: "reasoning",
+          id: entry.id,
+          summary: entry.summary,
+          text: entry.text,
+        };
+      case "command":
+        return {
+          kind: "command",
+          id: entry.id,
+          command: entry.command,
+          cwd: entry.cwd,
+          output: entry.output,
+          status: entry.status,
+          exitCode: entry.exitCode,
+          toolName: entry.toolName,
+          toolInput: entry.toolInput,
+        };
+      case "tool":
+        return {
+          kind: "tool",
+          id: entry.id,
+          source: entry.source,
+          server: entry.server,
+          tool: entry.tool,
+          status: entry.status,
+          input: entry.input,
+          message: entry.message,
+          result: entry.result,
+          error: entry.error,
+        };
+      case "fileChange":
+        return {
+          kind: "fileChange",
+          id: entry.id,
+          status: entry.status,
+          output: entry.output,
+          changes: entry.changes,
+        };
+      case "plan":
+        return {
+          kind: "plan",
+          id: entry.id,
+          text: entry.text,
+        };
+      case "user":
+        return entry;
+    }
+  });
 }
 
 async function readJson<T>(input: RequestInfo | URL, init?: RequestInit) {
@@ -162,10 +265,28 @@ async function consumeJsonLines<T>(response: Response, onEvent: (event: T) => vo
   }
 }
 
+function resolveModelSelection(status: AppStatus | null, storedModel: string | null) {
+  const options = status?.models ?? [];
+  if (options.length === 0) {
+    return "";
+  }
+
+  if (storedModel && options.some((option) => option.id === storedModel)) {
+    return storedModel;
+  }
+
+  if (status?.defaultModel && options.some((option) => option.id === status.defaultModel)) {
+    return status.defaultModel;
+  }
+
+  return options[0]?.id ?? "";
+}
+
 export default function Home() {
   const [providers, setProviders] = useState<ProviderCatalogEntry[]>([]);
   const [provider, setProvider] = useState<AgentProvider>("codex");
   const [status, setStatus] = useState<AppStatus | null>(null);
+  const [model, setModel] = useState<string>("");
   const [entries, setEntries] = useState<UiEntry[]>([]);
   const [message, setMessage] = useState("");
   const [threadId, setThreadId] = useState<string | null>(null);
@@ -178,6 +299,7 @@ export default function Home() {
   const [statusError, setStatusError] = useState<string | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
+  const currentStatus = status?.provider === provider ? status : null;
 
   const refreshStatus = useEffectEvent(async (targetProvider: AgentProvider) => {
     setLoadingStatus(true);
@@ -196,18 +318,35 @@ export default function Home() {
   });
 
   const loadThread = useEffectEvent(async (targetProvider: AgentProvider, savedThreadId: string) => {
+    const storedHistory = localStorage.getItem(historyStorageKey(targetProvider, savedThreadId));
+    if (storedHistory) {
+      try {
+        const parsed = JSON.parse(storedHistory) as HistoryEntry[];
+        startTransition(() => {
+          setEntries(normalizeHistory(parsed));
+          setThreadId(savedThreadId);
+        });
+      } catch {
+        localStorage.removeItem(historyStorageKey(targetProvider, savedThreadId));
+      }
+    }
+
     try {
       const thread = await readJson<ThreadHistoryResponse>(
         `/api/thread?provider=${targetProvider}&threadId=${savedThreadId}`,
       );
       startTransition(() => {
-        setEntries(normalizeHistory(thread.entries));
+        if (thread.entries.length > 0 || !storedHistory) {
+          setEntries(normalizeHistory(thread.entries));
+        }
         setThreadId(thread.threadId);
       });
     } catch {
-      localStorage.removeItem(threadStorageKey(targetProvider));
-      setThreadId(null);
-      setEntries([]);
+      if (!storedHistory) {
+        localStorage.removeItem(threadStorageKey(targetProvider));
+        setThreadId(null);
+        setEntries([]);
+      }
     }
   });
 
@@ -873,8 +1012,28 @@ export default function Home() {
   }
 
   useEffect(() => {
+    setStatus(null);
+    setStatusError(null);
     void refreshStatus(provider);
   }, [provider]);
+
+  useEffect(() => {
+    const storedModel = localStorage.getItem(modelStorageKey(provider));
+    if (!currentStatus) {
+      setModel((current) => (current === (storedModel ?? "") ? current : (storedModel ?? "")));
+      return;
+    }
+
+    const nextModel = resolveModelSelection(currentStatus, storedModel);
+    setModel((current) => (current === nextModel ? current : nextModel));
+
+    if (nextModel) {
+      localStorage.setItem(modelStorageKey(provider), nextModel);
+      return;
+    }
+
+    localStorage.removeItem(modelStorageKey(provider));
+  }, [currentStatus, provider]);
 
   useEffect(() => {
     const savedThread = localStorage.getItem(threadStorageKey(provider));
@@ -885,13 +1044,31 @@ export default function Home() {
     }
 
     setThreadId(savedThread);
-    if (status?.loggedIn) {
+    if (currentStatus?.loggedIn) {
       void loadThread(provider, savedThread);
+      return;
     }
-  }, [provider, status?.loggedIn]);
+
+    const storedHistory = localStorage.getItem(historyStorageKey(provider, savedThread));
+    if (storedHistory) {
+      try {
+        setEntries(normalizeHistory(JSON.parse(storedHistory) as HistoryEntry[]));
+      } catch {
+        localStorage.removeItem(historyStorageKey(provider, savedThread));
+      }
+    }
+  }, [currentStatus?.loggedIn, provider]);
 
   useEffect(() => {
-    if (!status || status.installed || installing) {
+    if (!threadId) {
+      return;
+    }
+
+    localStorage.setItem(historyStorageKey(provider, threadId), JSON.stringify(historyForStorage(entries)));
+  }, [entries, provider, threadId]);
+
+  useEffect(() => {
+    if (!currentStatus || currentStatus.installed || installing) {
       return;
     }
 
@@ -935,10 +1112,10 @@ export default function Home() {
     };
 
     void runInstall();
-  }, [installing, provider, status]);
+  }, [currentStatus, installing, provider]);
 
   useEffect(() => {
-    if (!loginPending || status?.loggedIn) {
+    if (!loginPending || currentStatus?.loggedIn) {
       return;
     }
 
@@ -947,13 +1124,13 @@ export default function Home() {
     }, 3000);
 
     return () => window.clearInterval(timer);
-  }, [loginPending, provider, status?.loggedIn]);
+  }, [currentStatus?.loggedIn, loginPending, provider]);
 
   useEffect(() => {
-    if (status?.loggedIn) {
+    if (currentStatus?.loggedIn) {
       setLoginPending(false);
     }
-  }, [status?.loggedIn]);
+  }, [currentStatus?.loggedIn]);
 
   useEffect(() => {
     return () => {
@@ -965,13 +1142,20 @@ export default function Home() {
     setError(null);
 
     try {
-      const result = await readJson<{ authUrl: string }>("/api/login/start", {
+      const result = await readJson<LoginStartResponse>("/api/login/start", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ provider }),
       });
 
-      window.open(result.authUrl, "_blank", "noopener,noreferrer");
+      if (result.message) {
+        setSetupLogs([result.message]);
+      }
+
+      if (result.kind === "browser") {
+        window.open(result.authUrl, "_blank", "noopener,noreferrer");
+      }
+
       setLoginPending(true);
     } catch (loginError) {
       setError(loginError instanceof Error ? loginError.message : "Login failed.");
@@ -1007,6 +1191,7 @@ export default function Home() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           provider,
+          model: model || null,
           threadId,
           message: nextMessage,
         }),
@@ -1030,6 +1215,9 @@ export default function Home() {
   function handleNewConversation() {
     abortRef.current?.abort();
     abortRef.current = null;
+    if (threadId) {
+      localStorage.removeItem(historyStorageKey(provider, threadId));
+    }
     localStorage.removeItem(threadStorageKey(provider));
     setBusy(false);
     setError(null);
@@ -1038,19 +1226,32 @@ export default function Home() {
     setEntries([]);
   }
 
+  function handleModelChange(nextModel: string) {
+    if (nextModel === model) {
+      return;
+    }
+
+    abortRef.current?.abort();
+    abortRef.current = null;
+    localStorage.setItem(modelStorageKey(provider), nextModel);
+    setModel(nextModel);
+    handleNewConversation();
+  }
+
   const selectedProvider = providers.find((entry) => entry.id === provider);
-  const appReady = Boolean(status?.installed && status.loggedIn);
+  const currentModel = selectedModelOption(currentStatus, model);
+  const appReady = Boolean(currentStatus?.installed && currentStatus.loggedIn);
 
   return (
     <div className={styles.shell}>
       <aside className={styles.sidebar}>
         <div className={styles.brandBlock}>
           <p className={styles.kicker}>Agent Console</p>
-          <h1>Multi-agent shell with a Codex adapter wired first.</h1>
+          <h1>Multi-agent shell for Codex, Gemini, and Cursor runtimes.</h1>
           <p className={styles.lead}>
-            The transport contract is provider-based, not Codex-specific. Codex works now.
-            Claude Code and Gemini are reserved in the registry so they can be added later
-            without changing the API or the client state model.
+            Codex runs through its supported app-server transport. Gemini CLI and Cursor Agent CLI
+            run through ACP, so the provider picker can swap runtimes without changing the
+            client-side timeline model.
           </p>
         </div>
 
@@ -1083,19 +1284,19 @@ export default function Home() {
           <div className={styles.sectionHeader}>
             <span>Runtime</span>
             <span className={styles.inlineMeta}>
-              {loadingStatus ? "Checking" : status?.version || "Not installed"}
+              {loadingStatus ? "Checking" : currentStatus?.version || "Not installed"}
             </span>
           </div>
           <div className={styles.runtimeCard}>
             <div>
               <p className={styles.runtimeLabel}>Install</p>
-              <strong>{status?.installed ? "Ready" : installing ? "Installing" : "Missing"}</strong>
+              <strong>{currentStatus?.installed ? "Ready" : installing ? "Installing" : "Missing"}</strong>
             </div>
             <div>
               <p className={styles.runtimeLabel}>Login</p>
               <strong>
-                {status?.loggedIn
-                  ? status.account?.email || "Authenticated"
+                {currentStatus?.loggedIn
+                  ? currentStatus.account?.email || "Authenticated"
                   : loginPending
                     ? "Waiting"
                     : "Required"}
@@ -1103,24 +1304,53 @@ export default function Home() {
             </div>
             <div>
               <p className={styles.runtimeLabel}>Plan</p>
-              <strong>{status?.account?.planType || "Unknown"}</strong>
+              <strong>{currentStatus?.account?.planType || "Unknown"}</strong>
             </div>
           </div>
           {setupLogs.length > 0 ? <pre className={styles.logPanel}>{setupLogs.join("\n")}</pre> : null}
-          {!loadingStatus && status && !status.installed ? (
+          {!loadingStatus && currentStatus && !currentStatus.installed ? (
             <p className={styles.hint}>The app auto-installs the selected CLI on first load.</p>
           ) : null}
-          {!loadingStatus && status?.installed && !status.loggedIn ? (
+          {!loadingStatus && currentStatus?.installed && !currentStatus.loggedIn ? (
             <div className={styles.loginCard}>
-              <p>Codex CLI is installed but not authenticated yet.</p>
+              <p>{selectedProvider?.label || "This provider"} is installed but not authenticated yet.</p>
               <button type="button" className={styles.primaryButton} onClick={handleLogin}>
-                Open ChatGPT login
+                {loginButtonLabel(provider)}
               </button>
-              <p className={styles.hint}>Finish the browser sign-in, then come back here.</p>
+              <p className={styles.hint}>{loginHint(provider)}</p>
             </div>
           ) : null}
           {statusError ? <p className={styles.errorText}>{statusError}</p> : null}
           {error ? <p className={styles.errorText}>{error}</p> : null}
+        </section>
+
+        <section className={styles.modelSection}>
+          <div className={styles.sectionHeader}>
+            <span>Model</span>
+            <span className={styles.inlineMeta}>{currentModel?.label || "Unavailable"}</span>
+          </div>
+          <div className={styles.modelCard}>
+            <label className={styles.modelLabel} htmlFor="provider-model">
+              Choose the model used when this provider starts a conversation.
+            </label>
+            <select
+              id="provider-model"
+              className={styles.modelSelect}
+              value={model}
+              onChange={(event) => handleModelChange(event.target.value)}
+              disabled={!currentStatus || currentStatus.models.length === 0 || busy}
+            >
+              {(currentStatus?.models ?? []).map((option) => (
+                <option key={option.id} value={option.id}>
+                  {option.label}
+                </option>
+              ))}
+            </select>
+            <p className={styles.modelMeta}>
+              {currentModel?.description ||
+                "Changing models starts a fresh conversation so the provider does not resume a thread with mixed model settings."}
+            </p>
+          </div>
         </section>
       </aside>
 
@@ -1140,6 +1370,7 @@ export default function Home() {
               New conversation
             </button>
             <span className={styles.headerChip}>{appReady ? "Ready" : "Setup required"}</span>
+            {currentModel ? <span className={styles.headerChip}>{currentModel.label}</span> : null}
             {threadId ? <code className={styles.threadTag}>{threadId.slice(0, 12)}</code> : null}
           </div>
         </div>

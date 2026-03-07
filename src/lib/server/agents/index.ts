@@ -1,6 +1,8 @@
 import type { AgentProvider, ProviderCatalogEntry } from "@/lib/types";
 
 import { codexAdapter } from "./codex";
+import { cursorAdapter } from "./cursor";
+import { geminiAdapter } from "./gemini";
 import type { AgentAdapter } from "./types";
 
 const catalog: ProviderCatalogEntry[] = [
@@ -19,12 +21,22 @@ const catalog: ProviderCatalogEntry[] = [
   {
     id: "gemini",
     label: "Gemini CLI",
-    description: "Reserved adapter slot for Google's CLI.",
-    available: false,
+    description: "Google's coding agent runtime over ACP.",
+    available: true,
+  },
+  {
+    id: "cursor",
+    label: "Cursor Agent CLI",
+    description: "Cursor's coding agent runtime over ACP.",
+    available: true,
   },
 ];
 
-const adapters = new Map<AgentProvider, AgentAdapter>([["codex", codexAdapter]]);
+const adapters = new Map<AgentProvider, AgentAdapter>([
+  ["codex", codexAdapter],
+  ["gemini", geminiAdapter],
+  ["cursor", cursorAdapter],
+]);
 
 export function listProviders() {
   return catalog;

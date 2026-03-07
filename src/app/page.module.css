@@ -39,7 +39,8 @@
 }
 
 .providerSection,
-.runtimeSection {
+.runtimeSection,
+.modelSection {
   display: flex;
   flex-direction: column;
   gap: 0.85rem;
@@ -123,6 +124,7 @@
 }
 
 .runtimeCard,
+.modelCard,
 .loginCard,
 .emptyState,
 .eventCard,
@@ -171,6 +173,42 @@
   flex-direction: column;
   gap: 0.75rem;
   padding: 1rem;
+}
+
+.modelCard {
+  display: flex;
+  flex-direction: column;
+  gap: 0.7rem;
+  padding: 1rem;
+}
+
+.modelLabel,
+.modelMeta {
+  color: #5f667b;
+  line-height: 1.5;
+}
+
+.modelLabel {
+  font-size: 0.92rem;
+}
+
+.modelMeta {
+  font-size: 0.88rem;
+}
+
+.modelSelect {
+  width: 100%;
+  border: 1px solid rgba(36, 48, 71, 0.12);
+  border-radius: 0.95rem;
+  padding: 0.85rem 0.95rem;
+  background: rgba(255, 255, 255, 0.96);
+  color: #1f2740;
+  font: inherit;
+}
+
+.modelSelect:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
 }
 
 .hint {

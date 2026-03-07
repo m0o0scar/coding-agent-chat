@@ -17,7 +17,15 @@ export const codexAdapter: AgentAdapter = {
   },
   getStatus: getAppStatus,
   ensureInstalled: ensureCodexInstalled,
-  startLogin,
+  startLogin: async () => {
+    const login = await startLogin();
+    return {
+      kind: "browser",
+      authUrl: login.authUrl,
+      loginId: login.loginId,
+      message: "Finish the ChatGPT sign-in, then return here.",
+    };
+  },
   readThreadHistory,
   streamChat,
 };
