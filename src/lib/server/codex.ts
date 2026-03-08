@@ -1,7 +1,8 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
-import { readFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { readdir, readFile } from "node:fs/promises";
 
 import type {
   AppStatus,
@@ -206,6 +207,7 @@ const CODEX_MODEL_OPTIONS: ModelOption[] = [
 
 let activeInstall: Promise<void> | null = null;
 let activeLoginSession: CodexLoginSession | null = null;
+let resolvedCodexCommand: Promise<string> | null = null;
 
 function npmCommand() {
   return process.platform === "win32" ? "npm.cmd" : "npm";
@@ -240,6 +242,82 @@ function stringifyCompact(value: unknown): string | null {
   }
 }
 
+function baseSpawnOptions() {
+  return {
+    env: process.env,
+    cwd: WORKSPACE_ROOT,
+  };
+}
+
+function decodeBase64Url(value: string) {
+  const normalized = value.replace(/-/g, "+").replace(/_/g, "/");
+  const padding = (4 - (normalized.length % 4)) % 4;
+  return Buffer.from(normalized + "=".repeat(padding), "base64").toString("utf8");
+}
+
+function parseJwtPayload(token: string): Record<string, unknown> | null {
+  const payload = token.split(".")[1];
+  if (!payload) {
+    return null;
+  }
+
+  try {
+    const parsed = JSON.parse(decodeBase64Url(payload)) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return null;
+    }
+
+    return parsed as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
+function asRecord(value: unknown) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return null;
+  }
+
+  return value as Record<string, unknown>;
+}
+
+async function readCachedAccount() {
+  try {
+    const content = await readFile(path.join(os.homedir(), ".codex", "auth.json"), "utf8");
+    const parsed = asRecord(JSON.parse(content));
+    const tokens = asRecord(parsed?.tokens);
+    const accessPayload = normalizeText(tokens?.access_token)
+      ? parseJwtPayload(normalizeText(tokens?.access_token))
+      : null;
+    const idPayload = normalizeText(tokens?.id_token)
+      ? parseJwtPayload(normalizeText(tokens?.id_token))
+      : null;
+    const authClaims =
+      asRecord(accessPayload?.["https://api.openai.com/auth"]) ??
+      asRecord(idPayload?.["https://api.openai.com/auth"]);
+    const profileClaims =
+      asRecord(accessPayload?.["https://api.openai.com/profile"]) ?? idPayload;
+    const email =
+      normalizeText(profileClaims?.email) ||
+      normalizeText(accessPayload?.email) ||
+      normalizeText(idPayload?.email) ||
+      null;
+    const planType = normalizeText(authClaims?.chatgpt_plan_type) || null;
+
+    if (!email && !planType) {
+      return null;
+    }
+
+    return {
+      type: "chatgpt",
+      email,
+      planType,
+    } satisfies CodexAccount;
+  } catch {
+    return null;
+  }
+}
+
 async function readCodexConfiguredModel() {
   try {
     const config = await readFile(path.join(os.homedir(), ".codex", "config.toml"), "utf8");
@@ -263,6 +341,88 @@ function codexModelOptions(configuredModel: string | null) {
     },
     ...CODEX_MODEL_OPTIONS,
   ];
+}
+
+async function readWindowsWhereCandidates() {
+  if (process.platform !== "win32") {
+    return [];
+  }
+
+  try {
+    const result = await readCommandOutput("where.exe", ["codex"]);
+    if (result.exitCode !== 0) {
+      return [];
+    }
+
+    return result.stdout
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+async function readCursorExtensionCandidates() {
+  if (process.platform !== "win32") {
+    return [];
+  }
+
+  try {
+    const root = path.join(os.homedir(), ".cursor", "extensions");
+    const entries = await readdir(root, { withFileTypes: true });
+    return entries
+      .filter((entry) => entry.isDirectory())
+      .flatMap((entry) => {
+        const x64 = path.join(root, entry.name, "bin", "windows-x86_64", "codex.exe");
+        const arm64 = path.join(root, entry.name, "bin", "windows-aarch64", "codex.exe");
+        return [x64, arm64].filter((candidate) => existsSync(candidate));
+      });
+  } catch {
+    return [];
+  }
+}
+
+async function listCodexCommandCandidates() {
+  const candidates = new Set<string>();
+  if (process.platform === "win32") {
+    const appData = process.env.APPDATA ?? "";
+    const localAppData = process.env.LOCALAPPDATA ?? "";
+    candidates.add(path.join(appData, "npm", "codex.cmd"));
+    candidates.add(path.join(localAppData, "OpenAI", "Codex", "bin", "codex.exe"));
+  }
+  candidates.add("codex");
+
+  for (const candidate of await readWindowsWhereCandidates()) {
+    candidates.add(candidate);
+  }
+
+  for (const candidate of await readCursorExtensionCandidates()) {
+    candidates.add(candidate);
+  }
+
+  return Array.from(candidates).filter(Boolean);
+}
+
+async function resolveCodexCommand() {
+  if (!resolvedCodexCommand) {
+    resolvedCodexCommand = (async () => {
+      for (const candidate of await listCodexCommandCandidates()) {
+        try {
+          const result = await readCommandOutput(candidate, ["--version"]);
+          if (result.exitCode === 0) {
+            return candidate;
+          }
+        } catch {
+          // Try the next candidate.
+        }
+      }
+
+      return "codex";
+    })();
+  }
+
+  return await resolvedCodexCommand;
 }
 
 function parseJsonRecord(value: string): Record<string, unknown> | null {
@@ -336,7 +496,7 @@ async function readCommandOutput(
 ): Promise<{ exitCode: number | null; stdout: string; stderr: string }> {
   return await new Promise((resolve, reject) => {
     const child = spawn(command, args, {
-      env: process.env,
+      ...baseSpawnOptions(),
       stdio: ["ignore", "pipe", "pipe"],
     });
 
@@ -358,7 +518,8 @@ async function readCommandOutput(
 
 export async function isCodexInstalled() {
   try {
-    const result = await readCommandOutput("codex", ["--version"]);
+    const command = await resolveCodexCommand();
+    const result = await readCommandOutput(command, ["--version"]);
     if (result.exitCode !== 0) {
       return { installed: false, version: null };
     }
@@ -387,7 +548,7 @@ class CodexAppServerConnection {
   private notificationListener: ((message: JsonRpcMessage) => void) | null = null;
   private stderrListener: ((text: string) => void) | null = null;
 
-  constructor(options: { model?: string | null } = {}) {
+  constructor(options: { command: string; model?: string | null }) {
     const args = [
       "-c",
       'approval_policy="never"',
@@ -400,12 +561,11 @@ class CodexAppServerConnection {
     args.push("app-server");
 
     this.child = spawn(
-      "codex",
+      options.command,
       args,
       {
-        env: process.env,
+        ...baseSpawnOptions(),
         stdio: ["pipe", "pipe", "pipe"],
-        cwd: WORKSPACE_ROOT,
       },
     );
 
@@ -532,7 +692,7 @@ class CodexAppServerConnection {
 }
 
 class CodexLoginSession {
-  private connection = new CodexAppServerConnection();
+  private connection: CodexAppServerConnection | null = null;
   private completed = false;
   private expiresAt = Date.now() + 10 * 60 * 1000;
   private completion = createDeferred<void>();
@@ -541,6 +701,9 @@ class CodexLoginSession {
   private timeout: NodeJS.Timeout | null = null;
 
   async start() {
+    this.connection = new CodexAppServerConnection({
+      command: await resolveCodexCommand(),
+    });
     await this.connection.initialize();
     this.connection.onNotification((message) => {
       if (message.method !== "account/login/completed" || !message.params) {
@@ -609,7 +772,8 @@ class CodexLoginSession {
       this.timeout = null;
     }
 
-    this.connection.close();
+    this.connection?.close();
+    this.connection = null;
 
     if (activeLoginSession === this) {
       activeLoginSession = null;
@@ -618,7 +782,9 @@ class CodexLoginSession {
 }
 
 async function withConnection<T>(work: (connection: CodexAppServerConnection) => Promise<T>) {
-  const connection = new CodexAppServerConnection();
+  const connection = new CodexAppServerConnection({
+    command: await resolveCodexCommand(),
+  });
 
   try {
     await connection.initialize();
@@ -660,24 +826,42 @@ export async function getAppStatus(): Promise<AppStatus> {
 
   try {
     const account = await readAccount();
+    if (!account) {
+      const command = await resolveCodexCommand();
+      const loginStatus = await readCommandOutput(command, ["login", "status"]);
+      const cachedAccount = loginStatus.exitCode === 0 ? await readCachedAccount() : null;
+      return {
+        provider: "codex",
+        installed: true,
+        version: installProbe.version,
+        loggedIn: loginStatus.exitCode === 0,
+        account: cachedAccount,
+        installCommand,
+        models,
+        defaultModel,
+      };
+    }
+
     return {
       provider: "codex",
       installed: true,
       version: installProbe.version,
-      loggedIn: account !== null,
+      loggedIn: true,
       account,
       installCommand,
       models,
       defaultModel,
     };
   } catch {
-    const loginStatus = await readCommandOutput("codex", ["login", "status"]);
+    const command = await resolveCodexCommand();
+    const loginStatus = await readCommandOutput(command, ["login", "status"]);
+    const cachedAccount = loginStatus.exitCode === 0 ? await readCachedAccount() : null;
     return {
       provider: "codex",
       installed: true,
       version: installProbe.version,
       loggedIn: loginStatus.exitCode === 0,
-      account: null,
+      account: cachedAccount,
       installCommand,
       models,
       defaultModel,
@@ -915,7 +1099,10 @@ export async function streamChat(
   onEvent: (event: ChatStreamEvent) => void,
   signal?: AbortSignal,
 ) {
-  const connection = new CodexAppServerConnection({ model: input.model });
+  const connection = new CodexAppServerConnection({
+    command: await resolveCodexCommand(),
+    model: input.model,
+  });
   const turnDone = createDeferred<void>();
   const rawToolCalls = new Map<string, { source: ToolTraceSource; tool: string }>();
   let rawEventSequence = 0;
