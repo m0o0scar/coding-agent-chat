@@ -15,8 +15,8 @@ const ibmPlexMono = IBM_Plex_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "Agent Console",
-  description: "Next.js workspace chat UI for Codex today and more coding agents later.",
+  title: "A2A Console",
+  description: "Import Agent Cards, authenticate against their declared schemes, and chat with A2A agents.",
 };
 
 export default function RootLayout({

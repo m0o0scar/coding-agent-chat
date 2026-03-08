@@ -4,220 +4,52 @@ import {
   startTransition,
   useEffect,
   useEffectEvent,
+  useMemo,
   useRef,
   useState,
 } from "react";
 
 import type {
-  AgentProvider,
-  AppStatus,
-  ChatStreamEvent,
-  HistoryEntry,
-  InstallStreamEvent,
-  LoginStartResponse,
-  ProviderCatalogEntry,
-  ThreadHistoryResponse,
+  AgentAuthRequest,
+  AgentAuthResponse,
+  ConversationDetail,
+  ConversationEntry,
+  ConversationMessageRequest,
+  ConversationStreamEvent,
+  ConversationSummary,
+  ImportedAgentDetail,
+  ImportedAgentSummary,
+  OAuthCredentialInput,
+  RenderedPart,
+  SecuritySchemeSnapshot,
 } from "@/lib/types";
 
 import styles from "./page.module.css";
 
-type AssistantEntry = Extract<HistoryEntry, { kind: "assistant" }> & { live?: boolean };
-type ReasoningEntry = Extract<HistoryEntry, { kind: "reasoning" }> & { live?: boolean };
-type CommandEntry = Extract<HistoryEntry, { kind: "command" }> & { live?: boolean };
-type ToolEntry = Extract<HistoryEntry, { kind: "tool" }> & { live?: boolean };
-type FileChangeEntry = Extract<HistoryEntry, { kind: "fileChange" }> & { live?: boolean };
-type PlanEntry = Extract<HistoryEntry, { kind: "plan" }> & {
-  live?: boolean;
-  steps?: Array<{ title: string; status: string }>;
-};
-type UserEntry = Extract<HistoryEntry, { kind: "user" }>;
+type UiEntry = ConversationEntry & { live?: boolean };
 
-type UiEntry =
-  | AssistantEntry
-  | ReasoningEntry
-  | CommandEntry
-  | ToolEntry
-  | FileChangeEntry
-  | PlanEntry
-  | UserEntry;
+const SELECTED_AGENT_KEY = "codex-chat.a2a.agent";
 
-type StatusResponse = {
-  providers: ProviderCatalogEntry[];
-  defaultProvider: AgentProvider;
-  status: AppStatus | null;
-  error?: string;
-};
-
-function threadStorageKey(provider: AgentProvider) {
-  return `codex-chat.thread.${provider}`;
+function selectedConversationKey(agentId: string) {
+  return `codex-chat.a2a.context.${agentId}`;
 }
 
-function historyStorageKey(provider: AgentProvider, threadId: string) {
-  return `codex-chat.history.${provider}.${threadId}`;
-}
-
-function modelStorageKey(provider: AgentProvider) {
-  return `codex-chat.model.${provider}`;
-}
-
-function planSummary(steps: Array<{ title: string; status: string }>) {
-  return steps.map((step) => `${step.status.toUpperCase()} ${step.title}`).join("\n");
-}
-
-function selectedModelOption(status: AppStatus | null, model: string | null) {
-  if (!status || !model) {
-    return null;
-  }
-
-  return status.models.find((option) => option.id === model) ?? null;
-}
-
-function stringifyValue(value: unknown): string | null {
-  if (value == null) {
-    return null;
-  }
-
-  if (typeof value === "string") {
-    return value;
-  }
-
-  try {
-    return JSON.stringify(value, null, 2);
-  } catch {
-    return String(value);
-  }
-}
-
-function toolLabel(entry: ToolEntry) {
-  switch (entry.source) {
-    case "mcp":
-      return "MCP Tool";
-    case "web_search":
-      return "Web Search";
-    case "local_shell":
-      return "Local Shell";
-    case "acp":
-      return "ACP Tool";
-    case "custom":
-      return "Custom Tool";
-    case "dynamic":
-      return "Dynamic Tool";
-    default:
-      return "Tool Call";
-  }
-}
-
-function toolMeta(entry: ToolEntry) {
-  if (entry.source === "mcp" && entry.server) {
-    return `${entry.server} / ${entry.tool}`;
-  }
-
-  return entry.tool;
-}
-
-function fileChangeLabel(entry: FileChangeEntry) {
-  if (entry.changes.length === 0) {
-    return "No file details captured.";
-  }
-
-  return entry.changes.map((change) => `${change.kind.toUpperCase()} ${change.path}`).join("\n");
-}
-
-function loginButtonLabel(provider: AgentProvider) {
-  switch (provider) {
-    case "cursor":
-      return "Open Cursor login";
-    case "gemini":
-      return "Start Google login";
-    default:
-      return "Open ChatGPT login";
-  }
-}
-
-function loginHint(provider: AgentProvider) {
-  switch (provider) {
-    case "cursor":
-      return "Cursor will open its browser sign-in flow. Finish it, then come back here.";
-    case "gemini":
-      return "Gemini uses Google sign-in. Finish the browser flow if one opens, then come back here.";
-    default:
-      return "Finish the browser sign-in, then come back here.";
-  }
-}
-
-function normalizeHistory(entries: HistoryEntry[]): UiEntry[] {
-  return entries
-    .filter((entry) =>
-      entry.kind === "reasoning" ? Boolean(entry.summary.trim() || entry.text.trim()) : true,
-    )
-    .map((entry) => ({ ...entry, live: false })) as UiEntry[];
-}
-
-function historyForStorage(entries: UiEntry[]): HistoryEntry[] {
-  return entries.map((entry) => {
-    switch (entry.kind) {
-      case "assistant":
-        return {
-          kind: "assistant",
-          id: entry.id,
-          text: entry.text,
-          phase: entry.phase,
-        };
-      case "reasoning":
-        return {
-          kind: "reasoning",
-          id: entry.id,
-          summary: entry.summary,
-          text: entry.text,
-        };
-      case "command":
-        return {
-          kind: "command",
-          id: entry.id,
-          command: entry.command,
-          cwd: entry.cwd,
-          output: entry.output,
-          status: entry.status,
-          exitCode: entry.exitCode,
-          toolName: entry.toolName,
-          toolInput: entry.toolInput,
-        };
-      case "tool":
-        return {
-          kind: "tool",
-          id: entry.id,
-          source: entry.source,
-          server: entry.server,
-          tool: entry.tool,
-          status: entry.status,
-          input: entry.input,
-          message: entry.message,
-          result: entry.result,
-          error: entry.error,
-        };
-      case "fileChange":
-        return {
-          kind: "fileChange",
-          id: entry.id,
-          status: entry.status,
-          output: entry.output,
-          changes: entry.changes,
-        };
-      case "plan":
-        return {
-          kind: "plan",
-          id: entry.id,
-          text: entry.text,
-        };
-      case "user":
-        return entry;
+function cleanupLegacyStorage() {
+  const keys = Object.keys(localStorage);
+  for (const key of keys) {
+    if (
+      key.startsWith("codex-chat.thread.") ||
+      key.startsWith("codex-chat.history.") ||
+      key.startsWith("codex-chat.model.")
+    ) {
+      localStorage.removeItem(key);
     }
-  });
+  }
 }
 
 async function readJson<T>(input: RequestInfo | URL, init?: RequestInit) {
   const response = await fetch(input, init);
-  const body = (await response.json()) as T & { error?: string };
+  const body = (await response.json().catch(() => ({}))) as T & { error?: string };
 
   if (!response.ok) {
     throw new Error(body.error || "Request failed.");
@@ -265,738 +97,388 @@ async function consumeJsonLines<T>(response: Response, onEvent: (event: T) => vo
   }
 }
 
-function resolveModelSelection(status: AppStatus | null, storedModel: string | null) {
-  const options = status?.models ?? [];
-  if (options.length === 0) {
-    return "";
-  }
-
-  if (storedModel && options.some((option) => option.id === storedModel)) {
-    return storedModel;
-  }
-
-  if (status?.defaultModel && options.some((option) => option.id === status.defaultModel)) {
-    return status.defaultModel;
-  }
-
-  return options[0]?.id ?? "";
+function normalizeEntries(entries: ConversationEntry[]) {
+  return entries.map((entry) => ({ ...entry, live: false })) as UiEntry[];
 }
 
+function schemeLabel(scheme: SecuritySchemeSnapshot) {
+  switch (scheme.type) {
+    case "apiKey":
+      return `API Key (${scheme.in})`;
+    case "http":
+      return `HTTP ${scheme.scheme}`;
+    case "oauth2":
+      return "OAuth 2.0";
+    case "openIdConnect":
+      return "OpenID Connect";
+    case "mutualTLS":
+      return "mTLS";
+  }
+}
+
+function initialRequirementIndex(agent: ImportedAgentDetail | null) {
+  if (!agent || agent.card.securityRequirements.length === 0) {
+    return 0;
+  }
+
+  const selected = agent.auth.selectedRequirementSchemeIds;
+  const index = agent.card.securityRequirements.findIndex(
+    (requirement) =>
+      requirement.schemeIds.length === selected.length &&
+      requirement.schemeIds.every((schemeId) => selected.includes(schemeId)),
+  );
+
+  return index >= 0 ? index : 0;
+}
+
+function formatRelativeTime(value: string) {
+  const date = new Date(value);
+  const formatter = new Intl.RelativeTimeFormat(undefined, { numeric: "auto" });
+  const diffMinutes = Math.round((date.getTime() - Date.now()) / 60_000);
+
+  if (Math.abs(diffMinutes) < 60) {
+    return formatter.format(diffMinutes, "minute");
+  }
+
+  const diffHours = Math.round(diffMinutes / 60);
+  if (Math.abs(diffHours) < 48) {
+    return formatter.format(diffHours, "hour");
+  }
+
+  return date.toLocaleString();
+}
+
+function fileHref(part: Extract<RenderedPart, { kind: "file" }>) {
+  if (part.uri) {
+    return part.uri;
+  }
+
+  if (!part.bytes) {
+    return null;
+  }
+
+  const mimeType = part.mimeType || "application/octet-stream";
+  return `data:${mimeType};base64,${part.bytes}`;
+}
+
+function conversationTitle(conversation: ConversationSummary) {
+  return conversation.title.trim() || "Untitled conversation";
+}
+
+const AGENT_IMPORT_EXAMPLES = [
+  {
+    label: "Gemini via Google ADK (local)",
+    url: "http://localhost:8001/.well-known/agent-card.json",
+    note: "Official Google ADK A2A quickstarts expose Gemini-backed demo agents here by default.",
+  },
+  {
+    label: "Any hosted A2A agent",
+    url: "https://agent.example.com/.well-known/agent-card.json",
+    note: "The A2A spec standardizes the well-known Agent Card path at `/.well-known/agent-card.json`.",
+  },
+] as const;
+
 export default function Home() {
-  const [providers, setProviders] = useState<ProviderCatalogEntry[]>([]);
-  const [provider, setProvider] = useState<AgentProvider>("codex");
-  const [status, setStatus] = useState<AppStatus | null>(null);
-  const [model, setModel] = useState<string>("");
+  const [agents, setAgents] = useState<ImportedAgentSummary[]>([]);
+  const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null);
+  const [selectedAgent, setSelectedAgent] = useState<ImportedAgentDetail | null>(null);
+  const [conversations, setConversations] = useState<ConversationSummary[]>([]);
+  const [selectedContextId, setSelectedContextId] = useState<string | null>(null);
   const [entries, setEntries] = useState<UiEntry[]>([]);
+  const [latestTaskId, setLatestTaskId] = useState<string | null>(null);
+  const [latestState, setLatestState] = useState<ConversationDetail["latestState"]>(null);
   const [message, setMessage] = useState("");
-  const [threadId, setThreadId] = useState<string | null>(null);
-  const [loadingStatus, setLoadingStatus] = useState(true);
-  const [installing, setInstalling] = useState(false);
+  const [importUrl, setImportUrl] = useState("");
+  const [importLabel, setImportLabel] = useState("");
+  const [authSchemeId, setAuthSchemeId] = useState("");
+  const [authRequirementIndex, setAuthRequirementIndex] = useState(0);
+  const [apiKeyValue, setApiKeyValue] = useState("");
+  const [httpToken, setHttpToken] = useState("");
+  const [httpUsername, setHttpUsername] = useState("");
+  const [httpPassword, setHttpPassword] = useState("");
+  const [oauthFlow, setOauthFlow] = useState("authorizationCode");
+  const [oauthClientId, setOauthClientId] = useState("");
+  const [oauthClientSecret, setOauthClientSecret] = useState("");
+  const [oauthScopes, setOauthScopes] = useState("");
+  const [oauthUsername, setOauthUsername] = useState("");
+  const [oauthPassword, setOauthPassword] = useState("");
+  const [mtlsCert, setMtlsCert] = useState("");
+  const [mtlsKey, setMtlsKey] = useState("");
+  const [mtlsCa, setMtlsCa] = useState("");
+  const [mtlsPassphrase, setMtlsPassphrase] = useState("");
+  const [loadingAgents, setLoadingAgents] = useState(true);
+  const [loadingConversation, setLoadingConversation] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [loginPending, setLoginPending] = useState(false);
-  const [setupLogs, setSetupLogs] = useState<string[]>([]);
+  const [authBusy, setAuthBusy] = useState(false);
+  const [importing, setImporting] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [statusError, setStatusError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
-  const currentStatus = status?.provider === provider ? status : null;
+  const selectedScheme = useMemo(
+    () =>
+      selectedAgent?.card.securitySchemes.find((scheme) => scheme.id === authSchemeId) ?? null,
+    [authSchemeId, selectedAgent],
+  );
 
-  const refreshStatus = useEffectEvent(async (targetProvider: AgentProvider) => {
-    setLoadingStatus(true);
-
-    try {
-      const data = await readJson<StatusResponse>(`/api/status?provider=${targetProvider}`);
-      setProviders(data.providers);
-      setStatus(data.status);
-      setStatusError(data.error ?? null);
-    } catch (fetchError) {
-      setStatus(null);
-      setStatusError(fetchError instanceof Error ? fetchError.message : "Failed to load status.");
-    } finally {
-      setLoadingStatus(false);
-    }
-  });
-
-  const loadThread = useEffectEvent(async (targetProvider: AgentProvider, savedThreadId: string) => {
-    const storedHistory = localStorage.getItem(historyStorageKey(targetProvider, savedThreadId));
-    if (storedHistory) {
-      try {
-        const parsed = JSON.parse(storedHistory) as HistoryEntry[];
-        startTransition(() => {
-          setEntries(normalizeHistory(parsed));
-          setThreadId(savedThreadId);
-        });
-      } catch {
-        localStorage.removeItem(historyStorageKey(targetProvider, savedThreadId));
-      }
-    }
+  const loadAgents = useEffectEvent(async () => {
+    setLoadingAgents(true);
 
     try {
-      const thread = await readJson<ThreadHistoryResponse>(
-        `/api/thread?provider=${targetProvider}&threadId=${savedThreadId}`,
-      );
-      startTransition(() => {
-        if (thread.entries.length > 0 || !storedHistory) {
-          setEntries(normalizeHistory(thread.entries));
-        }
-        setThreadId(thread.threadId);
-      });
-    } catch {
-      if (!storedHistory) {
-        localStorage.removeItem(threadStorageKey(targetProvider));
-        setThreadId(null);
+      const data = await readJson<{ agents: ImportedAgentSummary[] }>("/api/agents");
+      setAgents(data.agents);
+
+      const storedAgentId = localStorage.getItem(SELECTED_AGENT_KEY);
+      const nextAgentId =
+        (storedAgentId && data.agents.some((agent) => agent.id === storedAgentId)
+          ? storedAgentId
+          : data.agents[0]?.id) ?? null;
+      setSelectedAgentId(nextAgentId);
+      if (!nextAgentId) {
+        setSelectedAgent(null);
+        setConversations([]);
+        setSelectedContextId(null);
         setEntries([]);
       }
+    } catch (loadError) {
+      setError(loadError instanceof Error ? loadError.message : "Failed to load agents.");
+    } finally {
+      setLoadingAgents(false);
     }
   });
 
-  function applyStreamEvent(event: ChatStreamEvent) {
+  const loadAgentDetail = useEffectEvent(async (agentId: string) => {
+    try {
+      const agent = await readJson<ImportedAgentDetail>(`/api/agents/${agentId}`);
+      setSelectedAgent(agent);
+      const nextRequirementIndex = initialRequirementIndex(agent);
+      setAuthRequirementIndex(nextRequirementIndex);
+      setAuthSchemeId(
+        agent.auth.selectedRequirementSchemeIds[0] ||
+          agent.card.securityRequirements[nextRequirementIndex]?.schemeIds[0] ||
+          agent.card.securitySchemes[0]?.id ||
+          "",
+      );
+    } catch (loadError) {
+      setSelectedAgent(null);
+      setError(loadError instanceof Error ? loadError.message : "Failed to load agent.");
+    }
+  });
+
+  const loadConversations = useEffectEvent(async (agentId: string) => {
+    const data = await readJson<{ conversations: ConversationSummary[] }>(
+      `/api/conversations?agentId=${agentId}`,
+    );
+    setConversations(data.conversations);
+
+    const storedContextId = localStorage.getItem(selectedConversationKey(agentId));
+    const nextContextId =
+      (storedContextId &&
+      data.conversations.some((conversation) => conversation.contextId === storedContextId)
+        ? storedContextId
+        : data.conversations[0]?.contextId) ?? null;
+
+    setSelectedContextId(nextContextId);
+  });
+
+  const loadConversation = useEffectEvent(async (agentId: string, contextId: string) => {
+    setLoadingConversation(true);
+
+    try {
+      const detail = await readJson<ConversationDetail>(
+        `/api/conversations/${contextId}?agentId=${agentId}`,
+      );
+
+      startTransition(() => {
+        setEntries(normalizeEntries(detail.entries));
+        setLatestTaskId(detail.latestTaskId);
+        setLatestState(detail.latestState);
+      });
+    } catch (loadError) {
+      setEntries([]);
+      setLatestTaskId(null);
+      setLatestState(null);
+      setError(loadError instanceof Error ? loadError.message : "Failed to load conversation.");
+    } finally {
+      setLoadingConversation(false);
+    }
+  });
+
+  async function refreshAgentsNow(preferredAgentId?: string | null) {
+    const data = await readJson<{ agents: ImportedAgentSummary[] }>("/api/agents");
+    setAgents(data.agents);
+
+    const storedAgentId = localStorage.getItem(SELECTED_AGENT_KEY);
+    const nextAgentId =
+      (preferredAgentId && data.agents.some((agent) => agent.id === preferredAgentId)
+        ? preferredAgentId
+        : storedAgentId && data.agents.some((agent) => agent.id === storedAgentId)
+        ? storedAgentId
+        : data.agents[0]?.id) ?? null;
+    setSelectedAgentId(nextAgentId);
+  }
+
+  async function refreshAgentDetailNow(agentId: string) {
+    const agent = await readJson<ImportedAgentDetail>(`/api/agents/${agentId}`);
+    setSelectedAgent(agent);
+    const nextRequirementIndex = initialRequirementIndex(agent);
+    setAuthRequirementIndex(nextRequirementIndex);
+    setAuthSchemeId(
+      agent.auth.selectedRequirementSchemeIds[0] ||
+        agent.card.securityRequirements[nextRequirementIndex]?.schemeIds[0] ||
+        agent.card.securitySchemes[0]?.id ||
+        "",
+    );
+  }
+
+  async function refreshConversationsNow(agentId: string) {
+    const data = await readJson<{ conversations: ConversationSummary[] }>(
+      `/api/conversations?agentId=${agentId}`,
+    );
+    setConversations(data.conversations);
+  }
+
+  async function refreshConversationNow(agentId: string, contextId: string) {
+    const detail = await readJson<ConversationDetail>(
+      `/api/conversations/${contextId}?agentId=${agentId}`,
+    );
+    startTransition(() => {
+      setEntries(normalizeEntries(detail.entries));
+      setLatestTaskId(detail.latestTaskId);
+      setLatestState(detail.latestState);
+    });
+  }
+
+  function applyStreamEvent(event: ConversationStreamEvent) {
     startTransition(() => {
       switch (event.type) {
-        case "thread_ready":
-          setThreadId(event.threadId);
-          localStorage.setItem(threadStorageKey(provider), event.threadId);
+        case "conversation_ready":
+          setSelectedContextId(event.contextId);
+          localStorage.setItem(selectedConversationKey(event.agentId), event.contextId);
           return;
-        case "item_started":
-          setEntries((current) => {
-            const item = event.item;
-            const itemId = typeof item.id === "string" ? item.id : `${event.turnId}-${current.length}`;
-
-            switch (item.type) {
-              case "agentMessage": {
-                const nextEntry: AssistantEntry = {
-                  kind: "assistant",
-                  id: itemId,
-                  text: typeof item.text === "string" ? item.text : "",
-                  phase: typeof item.phase === "string" ? item.phase : null,
-                  live: true,
-                };
-
-                if (!current.some((entry) => entry.id === itemId)) {
-                  return [...current, nextEntry];
-                }
-
-                return current.map((entry) =>
-                  entry.id === itemId && entry.kind === "assistant" ? nextEntry : entry,
-                );
-              }
-              case "reasoning":
-                return current;
-              case "commandExecution": {
-                const existing = current.find(
-                  (entry): entry is CommandEntry => entry.id === itemId && entry.kind === "command",
-                );
-                const nextEntry: CommandEntry = {
-                  kind: "command",
-                  id: itemId,
-                  command: typeof item.command === "string" ? item.command : existing?.command || "",
-                  cwd: typeof item.cwd === "string" ? item.cwd : existing?.cwd || "",
-                  output:
-                    typeof item.aggregatedOutput === "string"
-                      ? item.aggregatedOutput
-                      : existing?.output || "",
-                  status: typeof item.status === "string" ? item.status : existing?.status || "in_progress",
-                  exitCode:
-                    typeof item.exitCode === "number" ? item.exitCode : existing?.exitCode || null,
-                  toolName: existing?.toolName || null,
-                  toolInput: existing?.toolInput || null,
-                  live: true,
-                };
-
-                if (!existing) {
-                  return [...current, nextEntry];
-                }
-
-                return current.map((entry) =>
-                  entry.id === itemId && entry.kind === "command" ? nextEntry : entry,
-                );
-              }
-              case "fileChange": {
-                const nextEntry: FileChangeEntry = {
-                  kind: "fileChange",
-                  id: itemId,
-                  status: typeof item.status === "string" ? item.status : "in_progress",
-                  output: "",
-                  changes: Array.isArray(item.changes)
-                    ? item.changes.map((change) => ({
-                        path: typeof change?.path === "string" ? change.path : "",
-                        kind: typeof change?.kind === "string" ? change.kind : "updated",
-                        diff: typeof change?.diff === "string" ? change.diff : "",
-                      }))
-                    : [],
-                  live: true,
-                };
-
-                if (!current.some((entry) => entry.id === itemId)) {
-                  return [...current, nextEntry];
-                }
-
-                return current.map((entry) =>
-                  entry.id === itemId && entry.kind === "fileChange"
-                    ? { ...entry, ...nextEntry, output: entry.output }
-                    : entry,
-                );
-              }
-              case "mcpToolCall":
-              case "dynamicToolCall":
-              case "webSearch": {
-                const source =
-                  item.type === "mcpToolCall"
-                    ? "mcp"
-                    : item.type === "dynamicToolCall"
-                      ? "dynamic"
-                      : "web_search";
-                const nextEntry: ToolEntry = {
-                  kind: "tool",
-                  id: itemId,
-                  source,
-                  server:
-                    item.type === "mcpToolCall" && typeof item.server === "string" ? item.server : null,
-                  tool:
-                    item.type === "webSearch"
-                      ? "web_search"
-                      : typeof item.tool === "string"
-                        ? item.tool
-                        : "",
-                  status:
-                    typeof item.status === "string"
-                      ? item.status
-                      : item.type === "webSearch"
-                        ? "completed"
-                        : "in_progress",
-                  input:
-                    item.type === "webSearch"
-                      ? typeof item.query === "string"
-                        ? item.query
-                        : null
-                      : stringifyValue(item.arguments),
-                  message: item.type === "webSearch" ? stringifyValue(item.action) : null,
-                  result: null,
-                  error: null,
-                  live: true,
-                };
-
-                if (!current.some((entry) => entry.id === itemId)) {
-                  return [...current, nextEntry];
-                }
-
-                return current.map((entry) =>
-                  entry.id === itemId && entry.kind === "tool"
-                    ? {
-                        ...entry,
-                        ...nextEntry,
-                        result: entry.result,
-                        error: entry.error,
-                      }
-                    : entry,
-                );
-              }
-              case "plan": {
-                const nextEntry: PlanEntry = {
-                  kind: "plan",
-                  id: itemId,
-                  text: typeof item.text === "string" ? item.text : "",
-                  live: true,
-                };
-
-                if (!current.some((entry) => entry.id === itemId)) {
-                  return [...current, nextEntry];
-                }
-
-                return current.map((entry) =>
-                  entry.id === itemId && entry.kind === "plan" ? nextEntry : entry,
-                );
-              }
-              default:
-                return current;
-            }
-          });
+        case "task_started":
+          setLatestTaskId(event.taskId);
+          setLatestState(event.state);
           return;
-        case "item_completed":
-          setEntries((current) => {
-            const itemId = typeof event.item.id === "string" ? event.item.id : "";
-            const hasEntry = current.some((entry) => entry.id === itemId);
-
-            if (!hasEntry) {
-              switch (event.item.type) {
-                case "agentMessage":
-                  return [
-                    ...current,
-                    {
-                      kind: "assistant",
-                      id: itemId,
-                      text: typeof event.item.text === "string" ? event.item.text : "",
-                      phase: typeof event.item.phase === "string" ? event.item.phase : null,
-                      live: false,
-                    },
-                  ];
-                case "reasoning": {
-                  const summary = Array.isArray(event.item.summary)
-                    ? event.item.summary.join("\n").trim()
-                    : "";
-                  const text = Array.isArray(event.item.content)
-                    ? event.item.content.join("\n").trim()
-                    : "";
-
-                  if (!summary && !text) {
-                    return current;
-                  }
-
-                  return [
-                    ...current,
-                    {
-                      kind: "reasoning",
-                      id: itemId,
-                      summary,
-                      text,
-                      live: false,
-                    },
-                  ];
-                }
-                case "commandExecution":
-                  return [
-                    ...current,
-                    {
-                      kind: "command",
-                      id: itemId,
-                      command: typeof event.item.command === "string" ? event.item.command : "",
-                      cwd: typeof event.item.cwd === "string" ? event.item.cwd : "",
-                      output:
-                        typeof event.item.aggregatedOutput === "string"
-                          ? event.item.aggregatedOutput
-                          : "",
-                      status: typeof event.item.status === "string" ? event.item.status : "completed",
-                      exitCode:
-                        typeof event.item.exitCode === "number" ? event.item.exitCode : null,
-                      toolName: null,
-                      toolInput: null,
-                      live: false,
-                    },
-                  ];
-                case "fileChange":
-                  return [
-                    ...current,
-                    {
-                      kind: "fileChange",
-                      id: itemId,
-                      status: typeof event.item.status === "string" ? event.item.status : "completed",
-                      output: "",
-                      changes: Array.isArray(event.item.changes)
-                        ? event.item.changes.map((change) => ({
-                            path: typeof change?.path === "string" ? change.path : "",
-                            kind: typeof change?.kind === "string" ? change.kind : "updated",
-                            diff: typeof change?.diff === "string" ? change.diff : "",
-                          }))
-                        : [],
-                      live: false,
-                    },
-                  ];
-                case "mcpToolCall":
-                case "dynamicToolCall":
-                case "webSearch": {
-                  const source =
-                    event.item.type === "mcpToolCall"
-                      ? "mcp"
-                      : event.item.type === "dynamicToolCall"
-                        ? "dynamic"
-                        : "web_search";
-
-                  return [
-                    ...current,
-                    {
-                      kind: "tool",
-                      id: itemId,
-                      source,
-                      server:
-                        event.item.type === "mcpToolCall" && typeof event.item.server === "string"
-                          ? event.item.server
-                          : null,
-                      tool:
-                        event.item.type === "webSearch"
-                          ? "web_search"
-                          : typeof event.item.tool === "string"
-                            ? event.item.tool
-                            : "",
-                      status:
-                        typeof event.item.status === "string"
-                          ? event.item.status
-                          : event.item.type === "webSearch"
-                            ? "completed"
-                            : "completed",
-                      input:
-                        event.item.type === "webSearch"
-                          ? typeof event.item.query === "string"
-                            ? event.item.query
-                            : null
-                          : stringifyValue(event.item.arguments),
-                      message:
-                        event.item.type === "webSearch" ? stringifyValue(event.item.action) : null,
-                      result:
-                        event.item.type === "mcpToolCall"
-                          ? stringifyValue(event.item.result)
-                          : event.item.type === "dynamicToolCall"
-                            ? stringifyValue(event.item.contentItems)
-                            : null,
-                      error:
-                        event.item.type === "mcpToolCall"
-                          ? stringifyValue(event.item.error)
-                          : event.item.type === "dynamicToolCall" && event.item.success === false
-                            ? "Tool call failed."
-                            : null,
-                      live: false,
-                    },
-                  ];
-                }
-                case "plan":
-                  return [
-                    ...current,
-                    {
-                      kind: "plan",
-                      id: itemId,
-                      text: typeof event.item.text === "string" ? event.item.text : "",
-                      live: false,
-                    },
-                  ];
-              }
-            }
-
-            return current.map((entry) => {
-              if (entry.id !== event.item.id) {
-                return entry;
-              }
-
-              switch (entry.kind) {
-                case "assistant":
-                  return {
-                    ...entry,
-                    text: typeof event.item.text === "string" ? event.item.text : entry.text,
-                    phase: typeof event.item.phase === "string" ? event.item.phase : entry.phase,
-                    live: false,
-                  };
-                case "reasoning": {
-                  const summary = Array.isArray(event.item.summary)
-                    ? event.item.summary.join("\n")
-                    : entry.summary;
-                  const text = Array.isArray(event.item.content)
-                    ? event.item.content.join("\n")
-                    : entry.text;
-
-                  return {
-                    ...entry,
-                    summary,
-                    text,
-                    live: false,
-                  };
-                }
-                case "command":
-                  return {
-                    ...entry,
-                    command:
-                      typeof event.item.command === "string" ? event.item.command : entry.command,
-                    cwd: typeof event.item.cwd === "string" ? event.item.cwd : entry.cwd,
-                    output:
-                      typeof event.item.aggregatedOutput === "string"
-                        ? event.item.aggregatedOutput
-                        : entry.output,
-                    status: typeof event.item.status === "string" ? event.item.status : entry.status,
-                    exitCode:
-                      typeof event.item.exitCode === "number" ? event.item.exitCode : entry.exitCode,
-                    live: false,
-                  };
-                case "tool":
-                  return {
-                    ...entry,
-                    source:
-                      event.item.type === "mcpToolCall"
-                        ? "mcp"
-                        : event.item.type === "dynamicToolCall"
-                          ? "dynamic"
-                          : event.item.type === "webSearch"
-                            ? "web_search"
-                            : entry.source,
-                    server:
-                      event.item.type === "mcpToolCall" && typeof event.item.server === "string"
-                        ? event.item.server
-                        : entry.server,
-                    tool:
-                      event.item.type === "webSearch"
-                        ? "web_search"
-                        : typeof event.item.tool === "string"
-                          ? event.item.tool
-                          : entry.tool,
-                    status: typeof event.item.status === "string" ? event.item.status : entry.status,
-                    input:
-                      event.item.type === "webSearch"
-                        ? typeof event.item.query === "string"
-                          ? event.item.query
-                          : entry.input
-                        : event.item.type === "mcpToolCall" || event.item.type === "dynamicToolCall"
-                          ? stringifyValue(event.item.arguments) ?? entry.input
-                          : entry.input,
-                    message:
-                      event.item.type === "webSearch"
-                        ? stringifyValue(event.item.action) ?? entry.message
-                        : entry.message,
-                    result:
-                      event.item.type === "mcpToolCall"
-                        ? stringifyValue(event.item.result) ?? entry.result
-                        : event.item.type === "dynamicToolCall"
-                          ? stringifyValue(event.item.contentItems) ?? entry.result
-                          : entry.result,
-                    error:
-                      event.item.type === "mcpToolCall"
-                        ? stringifyValue(event.item.error) ?? entry.error
-                        : event.item.type === "dynamicToolCall" && event.item.success === false
-                          ? entry.error || "Tool call failed."
-                          : entry.error,
-                    live: false,
-                  };
-                case "fileChange":
-                  return {
-                    ...entry,
-                    status: typeof event.item.status === "string" ? event.item.status : entry.status,
-                    changes: Array.isArray(event.item.changes)
-                      ? event.item.changes.map((change) => ({
-                          path: typeof change?.path === "string" ? change.path : "",
-                          kind: typeof change?.kind === "string" ? change.kind : "updated",
-                          diff: typeof change?.diff === "string" ? change.diff : "",
-                        }))
-                      : entry.changes,
-                    live: false,
-                  };
-                case "plan":
-                  return {
-                    ...entry,
-                    text: typeof event.item.text === "string" ? event.item.text : entry.text,
-                    live: false,
-                  };
-                default:
-                  return entry;
-              }
-            });
-          });
-          return;
-        case "agent_message_delta":
-          setEntries((current) =>
-            current.map((entry) =>
-              entry.id === event.itemId && entry.kind === "assistant"
-                ? { ...entry, text: entry.text + event.delta }
-                : entry,
-            ),
-          );
-          return;
-        case "reasoning_delta":
+        case "message_delta":
           setEntries((current) => {
             const existing = current.find(
-              (entry) => entry.id === event.itemId && entry.kind === "reasoning",
+              (entry) => entry.id === event.itemId && entry.kind === "agentMessage",
             );
 
             if (!existing) {
               return [
                 ...current,
                 {
-                  kind: "reasoning",
+                  kind: "agentMessage",
                   id: event.itemId,
-                  summary: "",
+                  taskId: event.taskId,
+                  timestamp: null,
                   text: event.delta,
+                  parts: [{ kind: "text", text: event.delta }],
                   live: true,
                 },
               ];
             }
 
             return current.map((entry) =>
-              entry.id === event.itemId && entry.kind === "reasoning"
-                ? { ...entry, text: entry.text + event.delta }
-                : entry,
-            );
-          });
-          return;
-        case "reasoning_summary_delta":
-          setEntries((current) => {
-            const existing = current.find(
-              (entry) => entry.id === event.itemId && entry.kind === "reasoning",
-            );
-
-            if (!existing) {
-              return [
-                ...current,
-                {
-                  kind: "reasoning",
-                  id: event.itemId,
-                  summary: event.delta,
-                  text: "",
-                  live: true,
-                },
-              ];
-            }
-
-            return current.map((entry) =>
-              entry.id === event.itemId && entry.kind === "reasoning"
-                ? { ...entry, summary: entry.summary + event.delta }
-                : entry,
-            );
-          });
-          return;
-        case "command_seed":
-          setEntries((current) => {
-            const existing = current.find(
-              (entry): entry is CommandEntry => entry.id === event.itemId && entry.kind === "command",
-            );
-
-            const nextEntry: CommandEntry = {
-              kind: "command",
-              id: event.itemId,
-              command: event.command,
-              cwd: event.cwd,
-              output: existing?.output || "",
-              status: existing?.status || "requested",
-              exitCode: existing?.exitCode || null,
-              toolName: event.toolName,
-              toolInput: event.toolInput,
-              live: true,
-            };
-
-            if (!existing) {
-              return [...current, nextEntry];
-            }
-
-            return current.map((entry) =>
-              entry.id === event.itemId && entry.kind === "command"
+              entry.id === event.itemId && entry.kind === "agentMessage"
                 ? {
                     ...entry,
-                    command: event.command || entry.command,
-                    cwd: event.cwd || entry.cwd,
-                    toolName: event.toolName,
-                    toolInput: event.toolInput,
+                    text: entry.text + event.delta,
+                    parts: [...entry.parts, { kind: "text", text: event.delta }],
                     live: true,
                   }
                 : entry,
             );
           });
           return;
-        case "command_output_delta":
-          setEntries((current) => {
-            if (!current.some((entry) => entry.id === event.itemId && entry.kind === "command")) {
-              return [
-                ...current,
-                {
-                  kind: "command",
-                  id: event.itemId,
-                  command: "",
-                  cwd: "",
-                  output: event.delta,
-                  status: "in_progress",
-                  exitCode: null,
-                  toolName: null,
-                  toolInput: null,
-                  live: true,
-                },
-              ];
-            }
-
-            return current.map((entry) =>
-              entry.id === event.itemId && entry.kind === "command"
-                ? { ...entry, output: entry.output + event.delta }
-                : entry,
-            );
-          });
-          return;
-        case "file_change_delta":
-          setEntries((current) => {
-            if (!current.some((entry) => entry.id === event.itemId && entry.kind === "fileChange")) {
-              return [
-                ...current,
-                {
-                  kind: "fileChange",
-                  id: event.itemId,
-                  status: "in_progress",
-                  output: event.delta,
-                  changes: [],
-                  live: true,
-                },
-              ];
-            }
-
-            return current.map((entry) =>
-              entry.id === event.itemId && entry.kind === "fileChange"
-                ? { ...entry, output: entry.output + event.delta }
-                : entry,
-            );
-          });
-          return;
-        case "plan_updated":
-          setEntries((current) => {
-            const id = `plan-${event.turnId}`;
-            const nextEntry: PlanEntry = {
-              kind: "plan",
-              id,
-              text: planSummary(event.steps),
-              steps: event.steps,
-              live: true,
-            };
-
-            if (!current.some((entry) => entry.id === id)) {
-              return [...current, nextEntry];
-            }
-
-            return current.map((entry) => (entry.id === id ? nextEntry : entry));
-          });
-          return;
-        case "tool_progress":
-          setEntries((current) => {
-            const nextEntry: ToolEntry = {
-              kind: "tool",
-              id: event.itemId,
-              source: event.source,
-              server: event.server,
-              tool: event.tool,
-              status: event.status,
-              input: event.input,
+        case "task_status":
+          setLatestTaskId(event.taskId);
+          setLatestState(event.state);
+          setEntries((current) => [
+            ...current,
+            {
+              kind: "taskStatus",
+              id: `status:${event.taskId}:${event.state}:${event.timestamp ?? Date.now().toString()}`,
+              taskId: event.taskId,
+              state: event.state,
               message: event.message,
-              result: event.result,
-              error: event.error,
-              live: true,
+              timestamp: event.timestamp,
+              final: event.final,
+              live: !event.final,
+            },
+          ]);
+          return;
+        case "artifact_update":
+          setEntries((current) => {
+            const entryId = `artifact:${event.taskId}:${event.artifactId}`;
+            const existing = current.find(
+              (entry) => entry.id === entryId && entry.kind === "artifact",
+            );
+            const nextEntry: UiEntry = {
+              kind: "artifact",
+              id: entryId,
+              taskId: event.taskId,
+              artifactId: event.artifactId,
+              name: event.name,
+              description: event.description,
+              parts:
+                event.append && existing && existing.kind === "artifact"
+                  ? [...existing.parts, ...event.parts]
+                  : event.parts,
+              append: event.append,
+              lastChunk: event.lastChunk,
+              live: !event.lastChunk,
             };
 
-            if (!current.some((entry) => entry.id === event.itemId)) {
+            if (!existing) {
               return [...current, nextEntry];
             }
 
-            return current.map((entry) =>
-              entry.id === event.itemId && entry.kind === "command"
-                ? {
-                    ...entry,
-                    toolName: entry.toolName || event.tool,
-                    toolInput: entry.toolInput || event.input,
-                    live: true,
-                  }
-                : entry.id === event.itemId && entry.kind === "tool"
-                  ? {
-                      ...entry,
-                      source: event.source,
-                      server: event.server ?? entry.server,
-                      tool: event.tool || entry.tool,
-                      status: event.status || entry.status,
-                      input: event.input ?? entry.input,
-                      message: event.message ?? entry.message,
-                      result: event.result ?? entry.result,
-                      error: event.error ?? entry.error,
-                      live: true,
-                    }
-                  : entry,
-            );
+            return current.map((entry) => (entry.id === entryId ? nextEntry : entry));
           });
           return;
-        case "turn_completed":
+        case "input_required":
+        case "auth_required":
+          setLatestTaskId(event.taskId);
+          setLatestState(event.type === "input_required" ? "input-required" : "auth-required");
+          setEntries((current) => {
+            const entryId = `system:${event.taskId}:${event.type}`;
+            const nextEntry: UiEntry = {
+              kind: "system",
+              id: entryId,
+              taskId: event.taskId,
+              code: event.type === "input_required" ? "input-required" : "auth-required",
+              title: event.type === "input_required" ? "Input required" : "Authentication required",
+              text:
+                event.message ||
+                (event.type === "input_required"
+                  ? "The agent is waiting for more input."
+                  : "The agent requires additional authentication."),
+              timestamp: new Date().toISOString(),
+              live: false,
+            };
+
+            if (!current.some((entry) => entry.id === entryId)) {
+              return [...current, nextEntry];
+            }
+
+            return current.map((entry) => (entry.id === entryId ? nextEntry : entry));
+          });
+          return;
+        case "task_completed":
           setBusy(false);
-          if (event.error) {
-            setError(event.error);
-          }
+          setLatestState(event.state);
           setEntries((current) =>
             current.map((entry) =>
               "live" in entry && entry.live ? { ...entry, live: false } : entry,
             ),
           );
+          if (selectedAgentId && event.contextId) {
+            void refreshConversationsNow(selectedAgentId);
+            void refreshConversationNow(selectedAgentId, event.contextId);
+          }
           return;
         case "error":
           setBusy(false);
@@ -1012,125 +494,35 @@ export default function Home() {
   }
 
   useEffect(() => {
-    setStatus(null);
-    setStatusError(null);
-    void refreshStatus(provider);
-  }, [provider]);
+    cleanupLegacyStorage();
+    void loadAgents();
+  }, []);
 
   useEffect(() => {
-    const storedModel = localStorage.getItem(modelStorageKey(provider));
-    if (!currentStatus) {
-      setModel((current) => (current === (storedModel ?? "") ? current : (storedModel ?? "")));
-      return;
-    }
-
-    const nextModel = resolveModelSelection(currentStatus, storedModel);
-    setModel((current) => (current === nextModel ? current : nextModel));
-
-    if (nextModel) {
-      localStorage.setItem(modelStorageKey(provider), nextModel);
-      return;
-    }
-
-    localStorage.removeItem(modelStorageKey(provider));
-  }, [currentStatus, provider]);
-
-  useEffect(() => {
-    const savedThread = localStorage.getItem(threadStorageKey(provider));
-    if (!savedThread) {
-      setThreadId(null);
+    if (!selectedAgentId) {
+      setSelectedAgent(null);
+      setConversations([]);
+      setSelectedContextId(null);
       setEntries([]);
       return;
     }
 
-    setThreadId(savedThread);
-    if (currentStatus?.loggedIn) {
-      void loadThread(provider, savedThread);
+    localStorage.setItem(SELECTED_AGENT_KEY, selectedAgentId);
+    void loadAgentDetail(selectedAgentId);
+    void loadConversations(selectedAgentId);
+  }, [selectedAgentId]);
+
+  useEffect(() => {
+    if (!selectedAgentId || !selectedContextId) {
+      setEntries([]);
+      setLatestTaskId(null);
+      setLatestState(null);
       return;
     }
 
-    const storedHistory = localStorage.getItem(historyStorageKey(provider, savedThread));
-    if (storedHistory) {
-      try {
-        setEntries(normalizeHistory(JSON.parse(storedHistory) as HistoryEntry[]));
-      } catch {
-        localStorage.removeItem(historyStorageKey(provider, savedThread));
-      }
-    }
-  }, [currentStatus?.loggedIn, provider]);
-
-  useEffect(() => {
-    if (!threadId) {
-      return;
-    }
-
-    localStorage.setItem(historyStorageKey(provider, threadId), JSON.stringify(historyForStorage(entries)));
-  }, [entries, provider, threadId]);
-
-  useEffect(() => {
-    if (!currentStatus || currentStatus.installed || installing) {
-      return;
-    }
-
-    const runInstall = async () => {
-      setInstalling(true);
-      setSetupLogs([]);
-      setError(null);
-
-      try {
-        const response = await fetch("/api/install", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ provider }),
-        });
-
-        await consumeJsonLines<InstallStreamEvent>(response, (event) => {
-          startTransition(() => {
-            switch (event.type) {
-              case "install_started":
-                setSetupLogs([`$ ${event.command}`]);
-                break;
-              case "install_log":
-                setSetupLogs((current) => [...current, event.text.trimEnd()]);
-                break;
-              case "install_completed":
-                setStatus(event.status);
-                break;
-              case "error":
-                setError(event.message);
-                break;
-            }
-          });
-        });
-
-        await refreshStatus(provider);
-      } catch (installError) {
-        setError(installError instanceof Error ? installError.message : "Install failed.");
-      } finally {
-        setInstalling(false);
-      }
-    };
-
-    void runInstall();
-  }, [currentStatus, installing, provider]);
-
-  useEffect(() => {
-    if (!loginPending || currentStatus?.loggedIn) {
-      return;
-    }
-
-    const timer = window.setInterval(() => {
-      void refreshStatus(provider);
-    }, 3000);
-
-    return () => window.clearInterval(timer);
-  }, [currentStatus?.loggedIn, loginPending, provider]);
-
-  useEffect(() => {
-    if (currentStatus?.loggedIn) {
-      setLoginPending(false);
-    }
-  }, [currentStatus?.loggedIn]);
+    localStorage.setItem(selectedConversationKey(selectedAgentId), selectedContextId);
+    void loadConversation(selectedAgentId, selectedContextId);
+  }, [selectedAgentId, selectedContextId]);
 
   useEffect(() => {
     return () => {
@@ -1138,34 +530,150 @@ export default function Home() {
     };
   }, []);
 
-  async function handleLogin() {
+  async function handleImport(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!importUrl.trim() || importing) {
+      return;
+    }
+
+    setImporting(true);
     setError(null);
+    setNotice(null);
 
     try {
-      const result = await readJson<LoginStartResponse>("/api/login/start", {
+      const agent = await readJson<ImportedAgentDetail>("/api/agents", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ provider }),
+        body: JSON.stringify({
+          url: importUrl.trim(),
+          label: importLabel.trim() || null,
+        }),
       });
 
-      if (result.message) {
-        setSetupLogs([result.message]);
-      }
-
-      if (result.kind === "browser") {
-        window.open(result.authUrl, "_blank", "noopener,noreferrer");
-      }
-
-      setLoginPending(true);
-    } catch (loginError) {
-      setError(loginError instanceof Error ? loginError.message : "Login failed.");
+      setImportUrl("");
+      setImportLabel("");
+      setSelectedAgentId(agent.id);
+      setNotice(`Imported ${agent.card.name}.`);
+      await refreshAgentsNow(agent.id);
+    } catch (importError) {
+      setError(importError instanceof Error ? importError.message : "Import failed.");
+    } finally {
+      setImporting(false);
     }
   }
 
-  async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
+  async function handleDeleteAgent() {
+    if (!selectedAgentId) {
+      return;
+    }
+
+    setError(null);
+    setNotice(null);
+
+    try {
+      await readJson<{ ok: true }>(`/api/agents/${selectedAgentId}`, {
+        method: "DELETE",
+      });
+      localStorage.removeItem(selectedConversationKey(selectedAgentId));
+      if (localStorage.getItem(SELECTED_AGENT_KEY) === selectedAgentId) {
+        localStorage.removeItem(SELECTED_AGENT_KEY);
+      }
+      setNotice("Agent removed.");
+      await refreshAgentsNow(null);
+    } catch (deleteError) {
+      setError(deleteError instanceof Error ? deleteError.message : "Delete failed.");
+    }
+  }
+
+  async function handleAuthenticate(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const nextMessage = message.trim();
-    if (!nextMessage || busy) {
+
+    if (!selectedAgent || !authSchemeId || authBusy) {
+      return;
+    }
+
+    const payload: AgentAuthRequest = {
+      schemeId: authSchemeId,
+      requirementIndex: authRequirementIndex,
+      credentials: null,
+    };
+
+    switch (selectedScheme?.type) {
+      case "apiKey":
+        payload.credentials = { value: apiKeyValue };
+        break;
+      case "http":
+        payload.credentials =
+          selectedScheme.scheme.toLowerCase() === "basic"
+            ? { username: httpUsername, password: httpPassword }
+            : { token: httpToken };
+        break;
+      case "oauth2":
+        payload.credentials = {
+          grantType: oauthFlow as OAuthCredentialInput["grantType"],
+          clientId: oauthClientId,
+          clientSecret: oauthClientSecret,
+          scopes: oauthScopes
+            .split(",")
+            .map((scope) => scope.trim())
+            .filter(Boolean),
+          username: oauthUsername,
+          password: oauthPassword,
+        };
+        break;
+      case "openIdConnect":
+        payload.credentials = {
+          clientId: oauthClientId,
+          clientSecret: oauthClientSecret,
+          scopes: oauthScopes
+            .split(",")
+            .map((scope) => scope.trim())
+            .filter(Boolean),
+        };
+        break;
+      case "mutualTLS":
+        payload.credentials = {
+          cert: mtlsCert,
+          key: mtlsKey,
+          ca: mtlsCa || null,
+          passphrase: mtlsPassphrase || null,
+        };
+        break;
+    }
+
+    setAuthBusy(true);
+    setError(null);
+    setNotice(null);
+
+    try {
+      const result = await readJson<AgentAuthResponse>(`/api/agents/${selectedAgent.id}/auth`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+
+      if (result.kind === "redirect") {
+        window.open(result.authUrl, "_blank", "noopener,noreferrer");
+        setNotice(result.message);
+        window.setTimeout(() => {
+          void refreshAgentDetailNow(selectedAgent.id);
+          void refreshAgentsNow(selectedAgent.id);
+        }, 2500);
+      } else {
+        setSelectedAgent(result.agent);
+        setNotice("Authentication updated.");
+        await refreshAgentsNow(selectedAgent.id);
+      }
+    } catch (authError) {
+      setError(authError instanceof Error ? authError.message : "Authentication failed.");
+    } finally {
+      setAuthBusy(false);
+    }
+  }
+
+  async function handleSubmitMessage(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!selectedAgentId || !message.trim() || busy) {
       return;
     }
 
@@ -1173,365 +681,631 @@ export default function Home() {
     const controller = new AbortController();
     abortRef.current = controller;
 
+    const contextId = selectedContextId || "new";
+    const nextMessage = message.trim();
+    const taskId =
+      latestState === "input-required" ||
+      latestState === "auth-required" ||
+      latestState === "working" ||
+      latestState === "submitted"
+        ? latestTaskId
+        : null;
+
     setBusy(true);
     setError(null);
+    setNotice(null);
     setMessage("");
     setEntries((current) => [
       ...current,
       {
-        kind: "user",
-        id: `user-${Date.now()}`,
+        kind: "userMessage",
+        id: `local-user-${Date.now()}`,
+        taskId,
+        timestamp: new Date().toISOString(),
         text: nextMessage,
       },
     ]);
 
     try {
-      const response = await fetch("/api/chat", {
+      const response = await fetch(`/api/conversations/${contextId}/messages`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          provider,
-          model: model || null,
-          threadId,
+          agentId: selectedAgentId,
           message: nextMessage,
-        }),
+          taskId,
+        } satisfies ConversationMessageRequest),
         signal: controller.signal,
       });
 
       if (!response.ok) {
         const failed = (await response.json()) as { error?: string };
-        throw new Error(failed.error || "Chat request failed.");
+        throw new Error(failed.error || "Message request failed.");
       }
 
-      await consumeJsonLines<ChatStreamEvent>(response, applyStreamEvent);
-    } catch (chatError) {
+      await consumeJsonLines<ConversationStreamEvent>(response, applyStreamEvent);
+    } catch (sendError) {
       if (!controller.signal.aborted) {
-        setError(chatError instanceof Error ? chatError.message : "Chat failed.");
+        setBusy(false);
+        setError(sendError instanceof Error ? sendError.message : "Message failed.");
       }
-      setBusy(false);
     }
   }
 
-  function handleNewConversation() {
-    abortRef.current?.abort();
-    abortRef.current = null;
-    if (threadId) {
-      localStorage.removeItem(historyStorageKey(provider, threadId));
-    }
-    localStorage.removeItem(threadStorageKey(provider));
-    setBusy(false);
-    setError(null);
-    setMessage("");
-    setThreadId(null);
-    setEntries([]);
-  }
-
-  function handleModelChange(nextModel: string) {
-    if (nextModel === model) {
+  async function handleCancelTask() {
+    if (!selectedAgentId || !latestTaskId) {
       return;
     }
 
-    abortRef.current?.abort();
-    abortRef.current = null;
-    localStorage.setItem(modelStorageKey(provider), nextModel);
-    setModel(nextModel);
-    handleNewConversation();
+    try {
+      await readJson<{ ok: true }>(
+        `/api/tasks/${latestTaskId}/cancel?agentId=${selectedAgentId}`,
+        {
+          method: "POST",
+        },
+      );
+      setBusy(false);
+      if (selectedContextId) {
+        await refreshConversationNow(selectedAgentId, selectedContextId);
+      }
+    } catch (cancelError) {
+      setError(cancelError instanceof Error ? cancelError.message : "Cancel failed.");
+    }
   }
 
-  const selectedProvider = providers.find((entry) => entry.id === provider);
-  const currentModel = selectedModelOption(currentStatus, model);
-  const appReady = Boolean(currentStatus?.installed && currentStatus.loggedIn);
+  const composerDisabled = !selectedAgentId || busy || !selectedAgent?.auth.authenticated && selectedAgent?.card.securityRequirements.length;
+  const inputModeNote =
+    selectedAgent &&
+    !selectedAgent.card.defaultInputModes.includes("text/plain") &&
+    selectedAgent.card.defaultInputModes.length > 0
+      ? `This agent prefers ${selectedAgent.card.defaultInputModes.join(", ")}. The v1 composer only sends text/plain.`
+      : null;
 
   return (
     <div className={styles.shell}>
       <aside className={styles.sidebar}>
-        <div className={styles.brandBlock}>
-          <p className={styles.kicker}>Agent Console</p>
-          <h1>Multi-agent shell for Codex, Gemini, and Cursor runtimes.</h1>
-          <p className={styles.lead}>
-            Codex runs through its supported app-server transport. Gemini CLI and Cursor Agent CLI
-            run through ACP, so the provider picker can swap runtimes without changing the
-            client-side timeline model.
+        <section className={styles.heroCard}>
+          <p className={styles.eyebrow}>A2A Console</p>
+          <h1>Import agents by card, authenticate against their declared schemes, and work directly with tasks and artifacts.</h1>
+          <p className={styles.heroBody}>
+            The product now treats A2A agents as first-class. There is no provider picker, local CLI setup, or model switcher anymore.
           </p>
-        </div>
+        </section>
 
-        <section className={styles.providerSection}>
-          <div className={styles.sectionHeader}>
-            <span>Provider</span>
-            {selectedProvider ? (
-              <span className={styles.statusChip}>
-                {selectedProvider.available ? "Live" : "Planned"}
-              </span>
-            ) : null}
+        <section className={styles.panel}>
+          <div className={styles.panelHeader}>
+            <h2>Add Agent</h2>
+            <span>{loadingAgents ? "Loading" : `${agents.length} imported`}</span>
           </div>
-          <div className={styles.providerGrid}>
-            {providers.map((entry) => (
+          <form className={styles.stack} onSubmit={handleImport}>
+            <label className={styles.field}>
+              <span>Agent URL or Agent Card URL</span>
+              <input
+                value={importUrl}
+                onChange={(event) => setImportUrl(event.target.value)}
+                placeholder="https://agent.example.com"
+              />
+            </label>
+            <label className={styles.field}>
+              <span>Custom label</span>
+              <input
+                value={importLabel}
+                onChange={(event) => setImportLabel(event.target.value)}
+                placeholder="Optional"
+              />
+            </label>
+            <button type="submit" className={styles.primaryButton} disabled={importing}>
+              {importing ? "Importing" : "Import agent"}
+            </button>
+          </form>
+          <div className={styles.exampleBlock}>
+            <p className={styles.exampleTitle}>Common examples</p>
+            <div className={styles.exampleList}>
+              {AGENT_IMPORT_EXAMPLES.map((example) => (
+                <button
+                  key={example.label}
+                  type="button"
+                  className={styles.exampleButton}
+                  onClick={() => setImportUrl(example.url)}
+                >
+                  <strong>{example.label}</strong>
+                  <code>{example.url}</code>
+                  <span>{example.note}</span>
+                </button>
+              ))}
+            </div>
+            <p className={styles.hint}>
+              Gemini does not have one public A2A URL to paste here. In practice you import the
+              Agent Card for the Gemini-backed agent deployment you run or receive from a provider.
+            </p>
+          </div>
+        </section>
+
+        <section className={styles.panel}>
+          <div className={styles.panelHeader}>
+            <h2>Imported Agents</h2>
+            <span>{agents.length > 0 ? "Select one" : "None yet"}</span>
+          </div>
+          <div className={styles.agentList}>
+            {agents.map((agent) => (
               <button
-                key={entry.id}
+                key={agent.id}
                 type="button"
-                className={entry.id === provider ? styles.providerCardActive : styles.providerCard}
-                onClick={() => setProvider(entry.id)}
-                disabled={!entry.available}
+                className={agent.id === selectedAgentId ? styles.agentCardActive : styles.agentCard}
+                onClick={() => setSelectedAgentId(agent.id)}
               >
-                <strong>{entry.label}</strong>
-                <span>{entry.description}</span>
+                <strong>{agent.label}</strong>
+                <span>{agent.card.name}</span>
+                <small>
+                  {agent.transport} · {agent.auth.authenticated ? "Authenticated" : "Auth pending"}
+                </small>
               </button>
             ))}
           </div>
         </section>
 
-        <section className={styles.runtimeSection}>
-          <div className={styles.sectionHeader}>
-            <span>Runtime</span>
-            <span className={styles.inlineMeta}>
-              {loadingStatus ? "Checking" : currentStatus?.version || "Not installed"}
-            </span>
-          </div>
-          <div className={styles.runtimeCard}>
-            <div>
-              <p className={styles.runtimeLabel}>Install</p>
-              <strong>{currentStatus?.installed ? "Ready" : installing ? "Installing" : "Missing"}</strong>
+        {selectedAgent ? (
+          <section className={styles.panel}>
+            <div className={styles.panelHeader}>
+              <h2>{selectedAgent.label}</h2>
+              <div className={styles.inlineActions}>
+                <span className={styles.statusPill}>
+                  {selectedAgent.auth.authenticated ? "Ready" : "Auth required"}
+                </span>
+                <button type="button" className={styles.ghostButton} onClick={handleDeleteAgent}>
+                  Remove
+                </button>
+              </div>
             </div>
-            <div>
-              <p className={styles.runtimeLabel}>Login</p>
-              <strong>
-                {currentStatus?.loggedIn
-                  ? currentStatus.account?.email || "Authenticated"
-                  : loginPending
-                    ? "Waiting"
-                    : "Required"}
-              </strong>
+            <div className={styles.agentMeta}>
+              <p>{selectedAgent.card.description}</p>
+              <div className={styles.metaGrid}>
+                <div>
+                  <span>Version</span>
+                  <strong>{selectedAgent.card.version}</strong>
+                </div>
+                <div>
+                  <span>Protocol</span>
+                  <strong>{selectedAgent.card.protocolVersion}</strong>
+                </div>
+                <div>
+                  <span>Transport</span>
+                  <strong>{selectedAgent.transport}</strong>
+                </div>
+                <div>
+                  <span>Extended card</span>
+                  <strong>{selectedAgent.hasExtendedCard ? "Loaded" : selectedAgent.card.supportsAuthenticatedExtendedCard ? "Available" : "Not advertised"}</strong>
+                </div>
+              </div>
+              <div className={styles.tags}>
+                {selectedAgent.card.defaultInputModes.map((mode) => (
+                  <span key={mode} className={styles.tag}>{mode}</span>
+                ))}
+                {selectedAgent.card.defaultOutputModes.map((mode) => (
+                  <span key={mode} className={styles.tagMuted}>{mode}</span>
+                ))}
+              </div>
             </div>
-            <div>
-              <p className={styles.runtimeLabel}>Plan</p>
-              <strong>{currentStatus?.account?.planType || "Unknown"}</strong>
-            </div>
-          </div>
-          {setupLogs.length > 0 ? <pre className={styles.logPanel}>{setupLogs.join("\n")}</pre> : null}
-          {!loadingStatus && currentStatus && !currentStatus.installed ? (
-            <p className={styles.hint}>The app auto-installs the selected CLI on first load.</p>
-          ) : null}
-          {!loadingStatus && currentStatus?.installed && !currentStatus.loggedIn ? (
-            <div className={styles.loginCard}>
-              <p>{selectedProvider?.label || "This provider"} is installed but not authenticated yet.</p>
-              <button type="button" className={styles.primaryButton} onClick={handleLogin}>
-                {loginButtonLabel(provider)}
-              </button>
-              <p className={styles.hint}>{loginHint(provider)}</p>
-            </div>
-          ) : null}
-          {statusError ? <p className={styles.errorText}>{statusError}</p> : null}
-          {error ? <p className={styles.errorText}>{error}</p> : null}
-        </section>
 
-        <section className={styles.modelSection}>
-          <div className={styles.sectionHeader}>
-            <span>Model</span>
-            <span className={styles.inlineMeta}>{currentModel?.label || "Unavailable"}</span>
-          </div>
-          <div className={styles.modelCard}>
-            <label className={styles.modelLabel} htmlFor="provider-model">
-              Choose the model used when this provider starts a conversation.
-            </label>
-            <select
-              id="provider-model"
-              className={styles.modelSelect}
-              value={model}
-              onChange={(event) => handleModelChange(event.target.value)}
-              disabled={!currentStatus || currentStatus.models.length === 0 || busy}
-            >
-              {(currentStatus?.models ?? []).map((option) => (
-                <option key={option.id} value={option.id}>
-                  {option.label}
-                </option>
-              ))}
-            </select>
-            <p className={styles.modelMeta}>
-              {currentModel?.description ||
-                "Changing models starts a fresh conversation so the provider does not resume a thread with mixed model settings."}
-            </p>
-          </div>
-        </section>
+            <div className={styles.subsection}>
+              <div className={styles.subsectionHeader}>
+                <h3>Security</h3>
+                <span>{selectedAgent.card.securitySchemes.length} schemes</span>
+              </div>
+              {selectedAgent.card.securitySchemes.length === 0 ? (
+                <p className={styles.hint}>This agent does not advertise any security requirements.</p>
+              ) : (
+                <form className={styles.stack} onSubmit={handleAuthenticate}>
+                  {selectedAgent.card.securityRequirements.length > 0 ? (
+                    <label className={styles.field}>
+                      <span>Requirement set</span>
+                      <select
+                        value={authRequirementIndex}
+                        onChange={(event) => {
+                          const nextIndex = Number(event.target.value);
+                          setAuthRequirementIndex(nextIndex);
+                          setAuthSchemeId(
+                            selectedAgent.card.securityRequirements[nextIndex]?.schemeIds[0] || "",
+                          );
+                        }}
+                      >
+                        {selectedAgent.card.securityRequirements.map((requirement, index) => (
+                          <option key={`${requirement.schemeIds.join("-")}-${index}`} value={index}>
+                            {requirement.schemeIds.join(" + ")}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  ) : null}
+
+                  <label className={styles.field}>
+                    <span>Scheme</span>
+                    <select value={authSchemeId} onChange={(event) => setAuthSchemeId(event.target.value)}>
+                      {selectedAgent.card.securitySchemes.map((scheme) => (
+                        <option key={scheme.id} value={scheme.id}>
+                          {scheme.id} · {schemeLabel(scheme)}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+
+                  {selectedScheme?.type === "apiKey" ? (
+                    <label className={styles.field}>
+                      <span>API key</span>
+                      <input
+                        value={apiKeyValue}
+                        onChange={(event) => setApiKeyValue(event.target.value)}
+                        placeholder={selectedScheme.name}
+                      />
+                    </label>
+                  ) : null}
+
+                  {selectedScheme?.type === "http" && selectedScheme.scheme.toLowerCase() === "basic" ? (
+                    <>
+                      <label className={styles.field}>
+                        <span>Username</span>
+                        <input value={httpUsername} onChange={(event) => setHttpUsername(event.target.value)} />
+                      </label>
+                      <label className={styles.field}>
+                        <span>Password</span>
+                        <input
+                          type="password"
+                          value={httpPassword}
+                          onChange={(event) => setHttpPassword(event.target.value)}
+                        />
+                      </label>
+                    </>
+                  ) : null}
+
+                  {selectedScheme?.type === "http" && selectedScheme.scheme.toLowerCase() !== "basic" ? (
+                    <label className={styles.field}>
+                      <span>{selectedScheme.scheme} token</span>
+                      <input value={httpToken} onChange={(event) => setHttpToken(event.target.value)} />
+                    </label>
+                  ) : null}
+
+                  {selectedScheme?.type === "oauth2" ? (
+                    <>
+                      <label className={styles.field}>
+                        <span>Flow</span>
+                        <select value={oauthFlow} onChange={(event) => setOauthFlow(event.target.value)}>
+                          {selectedScheme.availableFlows.map((flow) => (
+                            <option key={flow} value={flow}>{flow}</option>
+                          ))}
+                        </select>
+                      </label>
+                      <label className={styles.field}>
+                        <span>Client ID</span>
+                        <input value={oauthClientId} onChange={(event) => setOauthClientId(event.target.value)} />
+                      </label>
+                      <label className={styles.field}>
+                        <span>Client secret</span>
+                        <input
+                          type="password"
+                          value={oauthClientSecret}
+                          onChange={(event) => setOauthClientSecret(event.target.value)}
+                        />
+                      </label>
+                      <label className={styles.field}>
+                        <span>Scopes</span>
+                        <input
+                          value={oauthScopes}
+                          onChange={(event) => setOauthScopes(event.target.value)}
+                          placeholder={selectedScheme.scopes.join(", ")}
+                        />
+                      </label>
+                      {oauthFlow === "password" ? (
+                        <>
+                          <label className={styles.field}>
+                            <span>Username</span>
+                            <input value={oauthUsername} onChange={(event) => setOauthUsername(event.target.value)} />
+                          </label>
+                          <label className={styles.field}>
+                            <span>Password</span>
+                            <input
+                              type="password"
+                              value={oauthPassword}
+                              onChange={(event) => setOauthPassword(event.target.value)}
+                            />
+                          </label>
+                        </>
+                      ) : null}
+                    </>
+                  ) : null}
+
+                  {selectedScheme?.type === "openIdConnect" ? (
+                    <>
+                      <label className={styles.field}>
+                        <span>Client ID</span>
+                        <input value={oauthClientId} onChange={(event) => setOauthClientId(event.target.value)} />
+                      </label>
+                      <label className={styles.field}>
+                        <span>Client secret</span>
+                        <input
+                          type="password"
+                          value={oauthClientSecret}
+                          onChange={(event) => setOauthClientSecret(event.target.value)}
+                        />
+                      </label>
+                      <label className={styles.field}>
+                        <span>Scopes</span>
+                        <input
+                          value={oauthScopes}
+                          onChange={(event) => setOauthScopes(event.target.value)}
+                          placeholder="openid, profile, email"
+                        />
+                      </label>
+                    </>
+                  ) : null}
+
+                  {selectedScheme?.type === "mutualTLS" ? (
+                    <>
+                      <label className={styles.field}>
+                        <span>Certificate PEM</span>
+                        <textarea value={mtlsCert} onChange={(event) => setMtlsCert(event.target.value)} />
+                      </label>
+                      <label className={styles.field}>
+                        <span>Private key PEM</span>
+                        <textarea value={mtlsKey} onChange={(event) => setMtlsKey(event.target.value)} />
+                      </label>
+                      <label className={styles.field}>
+                        <span>CA bundle PEM</span>
+                        <textarea value={mtlsCa} onChange={(event) => setMtlsCa(event.target.value)} />
+                      </label>
+                      <label className={styles.field}>
+                        <span>Passphrase</span>
+                        <input
+                          type="password"
+                          value={mtlsPassphrase}
+                          onChange={(event) => setMtlsPassphrase(event.target.value)}
+                        />
+                      </label>
+                    </>
+                  ) : null}
+
+                  <button type="submit" className={styles.primaryButton} disabled={authBusy}>
+                    {authBusy ? "Saving" : "Apply authentication"}
+                  </button>
+                </form>
+              )}
+            </div>
+
+            <div className={styles.subsection}>
+              <div className={styles.subsectionHeader}>
+                <h3>Skills</h3>
+                <span>{selectedAgent.card.skills.length}</span>
+              </div>
+              <div className={styles.skillList}>
+                {selectedAgent.card.skills.map((skill) => (
+                  <article key={skill.id} className={styles.skillCard}>
+                    <strong>{skill.name}</strong>
+                    <p>{skill.description}</p>
+                    <small>{skill.tags.join(" · ")}</small>
+                  </article>
+                ))}
+              </div>
+            </div>
+          </section>
+        ) : null}
       </aside>
 
       <main className={styles.main}>
-        <div className={styles.chatHeader}>
-          <div>
-            <p className={styles.kicker}>Conversation</p>
-            <h2>{selectedProvider?.label || "Agent"} stream</h2>
+        <section className={styles.conversationRail}>
+          <div className={styles.panelHeader}>
+            <h2>Contexts</h2>
+            <span>{conversations.length}</span>
           </div>
-          <div className={styles.headerMeta}>
+          <div className={styles.contextList}>
             <button
               type="button"
-              className={styles.secondaryButton}
-              onClick={handleNewConversation}
-              disabled={!threadId && entries.length === 0 && !message.trim() && !busy}
+              className={!selectedContextId ? styles.contextCardActive : styles.contextCard}
+              onClick={() => {
+                setSelectedContextId(null);
+                setEntries([]);
+                setLatestTaskId(null);
+                setLatestState(null);
+              }}
             >
-              New conversation
+              <strong>New conversation</strong>
+              <span>Start fresh with the selected agent.</span>
             </button>
-            <span className={styles.headerChip}>{appReady ? "Ready" : "Setup required"}</span>
-            {currentModel ? <span className={styles.headerChip}>{currentModel.label}</span> : null}
-            {threadId ? <code className={styles.threadTag}>{threadId.slice(0, 12)}</code> : null}
-          </div>
-        </div>
 
-        <div className={styles.timeline}>
-          {entries.length === 0 ? (
-            <div className={styles.emptyState}>
-              <p className={styles.emptyTitle}>No turns yet.</p>
-              <p className={styles.emptyBody}>
-                Once setup is complete, your messages stream reasoning, command output, tool
-                progress, and final answers into this timeline.
+            {conversations.map((conversation) => (
+              <button
+                key={conversation.contextId}
+                type="button"
+                className={
+                  conversation.contextId === selectedContextId
+                    ? styles.contextCardActive
+                    : styles.contextCard
+                }
+                onClick={() => setSelectedContextId(conversation.contextId)}
+              >
+                <strong>{conversationTitle(conversation)}</strong>
+                <span>{conversation.latestState || "idle"}</span>
+                <small>{formatRelativeTime(conversation.updatedAt)}</small>
+              </button>
+            ))}
+          </div>
+        </section>
+
+        <section className={styles.workspace}>
+          <div className={styles.workspaceHeader}>
+            <div>
+              <p className={styles.eyebrow}>Conversation</p>
+              <h2>{selectedAgent?.card.name || "Select an agent"}</h2>
+              <p className={styles.workspaceMeta}>
+                {selectedContextId ? `Context ${selectedContextId.slice(0, 12)}` : "New context"}
+                {latestState ? ` · ${latestState}` : ""}
               </p>
             </div>
-          ) : (
-            entries.map((entry) => {
-              switch (entry.kind) {
-                case "user":
-                  return (
-                    <article key={entry.id} className={styles.userBubble}>
-                      <span className={styles.entryLabel}>User</span>
-                      <p>{entry.text}</p>
-                    </article>
-                  );
-                case "assistant":
-                  return (
-                    <article key={entry.id} className={styles.assistantBubble}>
-                      <span className={styles.entryLabel}>Assistant</span>
-                      <p>{entry.text || (entry.live ? "..." : "")}</p>
-                    </article>
-                  );
-                case "reasoning":
-                  return (
-                    <article key={entry.id} className={styles.eventCard}>
-                      <div className={styles.eventHeader}>
-                        <span className={styles.entryLabel}>Reasoning</span>
-                        <span className={styles.eventState}>{entry.live ? "streaming" : "done"}</span>
-                      </div>
-                      {entry.summary ? <p className={styles.reasoningSummary}>{entry.summary}</p> : null}
-                      {entry.text ? <pre className={styles.eventBody}>{entry.text}</pre> : null}
-                    </article>
-                  );
-                case "command":
-                  return (
-                    <article key={entry.id} className={styles.eventCard}>
-                      <div className={styles.eventHeader}>
-                        <span className={styles.entryLabel}>Command</span>
-                        <span className={styles.eventState}>{entry.status}</span>
-                      </div>
-                      {entry.toolName ? (
-                        <p className={styles.commandMeta}>Tool: {entry.toolName}</p>
-                      ) : null}
-                      <p className={styles.commandMeta}>{entry.cwd}</p>
-                      <code className={styles.commandLine}>
-                        {entry.command || entry.toolInput || "Waiting for command..."}
-                      </code>
-                      {entry.toolInput && entry.toolInput !== entry.command ? (
-                        <>
-                          <span className={styles.eventSubLabel}>Tool Input</span>
-                          <pre className={styles.eventBody}>{entry.toolInput}</pre>
-                        </>
-                      ) : null}
-                      <pre className={styles.eventBody}>{entry.output || "Waiting for output..."}</pre>
-                    </article>
-                  );
-                case "tool":
-                  return (
-                    <article key={entry.id} className={styles.eventCard}>
-                      <div className={styles.eventHeader}>
-                        <span className={styles.entryLabel}>{toolLabel(entry)}</span>
-                        <span className={styles.eventState}>{entry.status}</span>
-                      </div>
-                      <p className={styles.commandMeta}>{toolMeta(entry)}</p>
-                      {entry.input ? (
-                        <>
-                          <span className={styles.eventSubLabel}>Input</span>
-                          <pre className={styles.eventBody}>{entry.input}</pre>
-                        </>
-                      ) : null}
-                      {entry.message ? <p className={styles.toolMessage}>{entry.message}</p> : null}
-                      {entry.result ? (
-                        <>
-                          <span className={styles.eventSubLabel}>Result</span>
-                          <pre className={styles.eventBody}>{entry.result}</pre>
-                        </>
-                      ) : null}
-                      {entry.error ? (
-                        <>
-                          <span className={styles.eventSubLabel}>Error</span>
-                          <pre className={styles.eventBody}>{entry.error}</pre>
-                        </>
-                      ) : null}
-                    </article>
-                  );
-                case "fileChange":
-                  return (
-                    <article key={entry.id} className={styles.eventCard}>
-                      <div className={styles.eventHeader}>
-                        <span className={styles.entryLabel}>File Changes</span>
-                        <span className={styles.eventState}>{entry.status}</span>
-                      </div>
-                      <pre className={styles.eventBody}>{fileChangeLabel(entry)}</pre>
-                      {entry.output ? (
-                        <>
-                          <span className={styles.eventSubLabel}>Patch Output</span>
-                          <pre className={styles.eventBody}>{entry.output}</pre>
-                        </>
-                      ) : null}
-                      {entry.changes.map((change) =>
-                        change.diff ? (
-                          <div key={`${entry.id}-${change.path}-${change.kind}`} className={styles.fileChangeBlock}>
-                            <p className={styles.commandMeta}>
-                              {change.kind.toUpperCase()} {change.path}
-                            </p>
-                            <pre className={styles.eventBody}>{change.diff}</pre>
-                          </div>
-                        ) : null,
-                      )}
-                    </article>
-                  );
-                case "plan":
-                  return (
-                    <article key={entry.id} className={styles.eventCard}>
-                      <div className={styles.eventHeader}>
-                        <span className={styles.entryLabel}>Plan</span>
-                        <span className={styles.eventState}>{entry.live ? "live" : "snapshot"}</span>
-                      </div>
-                      <pre className={styles.eventBody}>
-                        {entry.steps ? planSummary(entry.steps) : entry.text}
-                      </pre>
-                    </article>
-                  );
-              }
-            })
-          )}
-        </div>
-
-        <form className={styles.composer} onSubmit={handleSubmit}>
-          <textarea
-            value={message}
-            onChange={(event) => setMessage(event.target.value)}
-            placeholder={
-              appReady
-                ? "Ask the agent to inspect, edit, or explain this workspace..."
-                : "Finish install and login before chatting."
-            }
-            disabled={!appReady || busy}
-            rows={4}
-          />
-          <div className={styles.composerFooter}>
-            <p className={styles.hint}>
-              Workspace root: <code>/Users/treeee/Downloads/projects/acp-demo/codex-chat</code>
-            </p>
-            <button
-              type="submit"
-              className={styles.primaryButton}
-              disabled={!appReady || busy || !message.trim()}
-            >
-              {busy ? "Streaming..." : "Send"}
-            </button>
+            <div className={styles.inlineActions}>
+              {latestTaskId && busy ? (
+                <button type="button" className={styles.secondaryButton} onClick={handleCancelTask}>
+                  Cancel task
+                </button>
+              ) : null}
+              <button
+                type="button"
+                className={styles.secondaryButton}
+                onClick={() => {
+                  setSelectedContextId(null);
+                  setEntries([]);
+                  setLatestTaskId(null);
+                  setLatestState(null);
+                }}
+              >
+                New context
+              </button>
+            </div>
           </div>
-        </form>
+
+          {notice ? <p className={styles.notice}>{notice}</p> : null}
+          {error ? <p className={styles.error}>{error}</p> : null}
+          {inputModeNote ? <p className={styles.hint}>{inputModeNote}</p> : null}
+
+          <div className={styles.timeline}>
+            {loadingConversation ? (
+              <div className={styles.emptyState}>
+                <p>Loading conversation…</p>
+              </div>
+            ) : entries.length === 0 ? (
+              <div className={styles.emptyState}>
+                <p className={styles.emptyTitle}>No messages yet.</p>
+                <p className={styles.emptyBody}>
+                  Import an agent, complete any required authentication, and start a context to see A2A task events and artifacts here.
+                </p>
+              </div>
+            ) : (
+              entries.map((entry) => {
+                switch (entry.kind) {
+                  case "userMessage":
+                    return (
+                      <article key={entry.id} className={styles.userBubble}>
+                        <span className={styles.entryLabel}>User</span>
+                        <p>{entry.text}</p>
+                      </article>
+                    );
+                  case "agentMessage":
+                    return (
+                      <article key={entry.id} className={styles.agentBubble}>
+                        <div className={styles.eventHeader}>
+                          <span className={styles.entryLabel}>Agent</span>
+                          <span className={styles.eventState}>{entry.live ? "streaming" : "message"}</span>
+                        </div>
+                        {entry.text ? <p>{entry.text}</p> : null}
+                        {entry.parts
+                          .filter((part) => part.kind !== "text")
+                          .map((part, index) => (
+                            <div key={`${entry.id}-${index}`} className={styles.partBlock}>
+                              {part.kind === "data" ? (
+                                <pre>{JSON.stringify(part.data, null, 2)}</pre>
+                              ) : (
+                                (() => {
+                                  const href = fileHref(part);
+                                  return href ? (
+                                    <a
+                                      href={href}
+                                      target="_blank"
+                                      rel="noreferrer"
+                                      className={styles.fileLink}
+                                    >
+                                      {part.name || part.uri || "Open file"}
+                                    </a>
+                                  ) : (
+                                    <span>{part.name || "Inline file payload"}</span>
+                                  );
+                                })()
+                              )}
+                            </div>
+                          ))}
+                      </article>
+                    );
+                  case "taskStatus":
+                    return (
+                      <article key={entry.id} className={styles.eventCard}>
+                        <div className={styles.eventHeader}>
+                          <span className={styles.entryLabel}>Task status</span>
+                          <span className={styles.eventState}>{entry.state}</span>
+                        </div>
+                        {entry.message ? <p>{entry.message}</p> : null}
+                        {entry.timestamp ? <small>{new Date(entry.timestamp).toLocaleString()}</small> : null}
+                      </article>
+                    );
+                  case "artifact":
+                    return (
+                      <article key={entry.id} className={styles.eventCard}>
+                        <div className={styles.eventHeader}>
+                          <span className={styles.entryLabel}>Artifact</span>
+                          <span className={styles.eventState}>{entry.artifactId}</span>
+                        </div>
+                        <p className={styles.workspaceMeta}>
+                          {entry.name || "Untitled artifact"}
+                          {entry.description ? ` · ${entry.description}` : ""}
+                        </p>
+                        <div className={styles.partStack}>
+                          {entry.parts.map((part, index) => (
+                            <div key={`${entry.id}-${index}`} className={styles.partBlock}>
+                              {part.kind === "text" ? <pre>{part.text}</pre> : null}
+                              {part.kind === "data" ? <pre>{JSON.stringify(part.data, null, 2)}</pre> : null}
+                              {part.kind === "file" ? (
+                                (() => {
+                                  const href = fileHref(part);
+                                  return href ? (
+                                    <a
+                                      href={href}
+                                      target="_blank"
+                                      rel="noreferrer"
+                                      className={styles.fileLink}
+                                    >
+                                      {part.name || part.uri || "Open file"}
+                                    </a>
+                                  ) : (
+                                    <span>{part.name || "Inline file payload"}</span>
+                                  );
+                                })()
+                              ) : null}
+                            </div>
+                          ))}
+                        </div>
+                      </article>
+                    );
+                  case "system":
+                    return (
+                      <article key={entry.id} className={styles.systemCard}>
+                        <div className={styles.eventHeader}>
+                          <span className={styles.entryLabel}>{entry.title}</span>
+                          <span className={styles.eventState}>{entry.code}</span>
+                        </div>
+                        <p>{entry.text}</p>
+                      </article>
+                    );
+                }
+              })
+            )}
+          </div>
+
+          <form className={styles.composer} onSubmit={handleSubmitMessage}>
+            <textarea
+              value={message}
+              onChange={(event) => setMessage(event.target.value)}
+              placeholder={
+                selectedAgent
+                  ? "Send a text/plain message to the selected agent..."
+                  : "Select an imported agent first."
+              }
+              disabled={!selectedAgentId || busy}
+            />
+            <div className={styles.composerFooter}>
+              <p className={styles.hint}>
+                v1 sends text only. Data and file outputs are rendered when the agent returns them.
+              </p>
+              <button type="submit" className={styles.primaryButton} disabled={Boolean(composerDisabled) || !message.trim()}>
+                {busy ? "Streaming" : "Send"}
+              </button>
+            </div>
+          </form>
+        </section>
       </main>
     </div>
   );
